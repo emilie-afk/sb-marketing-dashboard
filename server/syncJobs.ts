@@ -17,6 +17,7 @@ import { pullPlantBreakdown, plantBreakdownConfigured, PB_SOURCE_ID } from "./ad
 import { pullGrossProfit, grossProfitConfigured, GP_SOURCE_ID } from "./adapters/grossProfit";
 import { pullCorporateGifting, corporateGiftingConfigured, corporateGiftingHeld, CG_SOURCE_ID } from "./adapters/corporateGifting";
 import { pullTaskTracker, taskTrackerConfigured, TT_SOURCE_ID } from "./adapters/taskTracker";
+import { runGiftCatalog, giftCatalogConfigured, GIFT_SOURCE_ID } from "./giftCatalog/job";
 import { syncCorporateTasks } from "./corporateTasks";
 import { linkIntakeTasks } from "./intakeLinks";
 import { logServerError, redact } from "./redact";
@@ -30,7 +31,7 @@ export const BACKGROUND_PATH = "/.netlify/functions/sheet-sync-background";
 const SIG_HEADER = "x-mkd-job-signature";
 const TS_HEADER = "x-mkd-job-timestamp";
 
-export type PullKind = "plant_breakdown" | "gross_profit" | "corporate_gifting" | "task_tracker";
+export type PullKind = "plant_breakdown" | "gross_profit" | "corporate_gifting" | "task_tracker" | "gift_catalog";
 /** Reporting pulls from the team's other apps (read-only APIs, each with its own credential). */
 export const PULLS: Record<PullKind, { sourceId: string; label: string; configured: () => boolean; held?: () => string | null; run: (actor: string) => Promise<any> }> = {
   plant_breakdown: { sourceId: PB_SOURCE_ID, label: "Plant Revenue Breakdown", configured: plantBreakdownConfigured, run: (a) => pullPlantBreakdown(a) },
@@ -46,6 +47,8 @@ export const PULLS: Record<PullKind, { sourceId: string; label: string; configur
     await linkIntakeTasks().catch(() => {});
     return r;
   } },
+  // Store catalog refresh plus automatic gift classification of new and changed products (server/giftCatalog/job.ts).
+  gift_catalog: { sourceId: GIFT_SOURCE_ID, label: "Gift catalog", configured: giftCatalogConfigured, run: (a) => runGiftCatalog(a) },
 };
 export const pullKindForSource = (sourceId: string) => (Object.entries(PULLS).find(([, p]) => p.sourceId === sourceId)?.[0] ?? null) as PullKind | null;
 
