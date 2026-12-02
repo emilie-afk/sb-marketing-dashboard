@@ -30,6 +30,25 @@ describe("latest reported figure for a period that can't be answered", () => {
     expect(ad.value.value).toBe(1665.05);
     expect(ad.covered).toEqual(week);
     expect(ad.latest).toBeUndefined();
+    // Every figure names the app or sheet it came from, with when that source last sent data.
+    expect(ad.sources).toHaveLength(1);
+    expect(ad.sources[0].label).toBeTruthy();
+    expect(ad.sources[0].updatedAt).toBeTruthy();
+  });
+
+  it("a missing figure shown by its latest reported period still names its source", async () => {
+    const m = (await call("viewer", "GET", "/business/sb/summary?start=2030-04-01&end=2030-04-30&compare=previous_period")).body.metrics;
+    expect(m.find((x: any) => x.key === "ad_spend").sources).toHaveLength(1);
+    expect(m.find((x: any) => x.key === "sessions")?.sources ?? []).toEqual([]);
+  });
+
+  it("task lists state the dates they cover; product and vendor sections name their sources", async () => {
+    const w = (await call("viewer", "GET", "/business/sb/activities")).body.work;
+    expect(w.windows.dueSoon.end > w.windows.dueSoon.start).toBe(true);
+    expect(w.windows.recentlyCompleted.end).toBe(w.windows.dueSoon.start);
+    const s = (await call("viewer", "GET", `/business/sb/summary?start=${week.start}&end=${week.end}&compare=none`)).body;
+    expect(s.products.salesSource).toMatchObject({ id: "pull.plant_breakdown" });
+    expect(s.products.vendorProfit).toMatchObject({ salesSource: { id: "pull.plant_breakdown" }, profitSource: { id: "pull.gross_profit" } });
   });
 });
 

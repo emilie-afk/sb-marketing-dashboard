@@ -135,6 +135,10 @@ describe("calendar-day counting across a month", () => {
     let fb = (await call("viewer", "GET", `/business/sb/advertising?start=${apr.start}&end=${apr.end}`)).body.platforms.find((p: any) => p.platform === "facebook");
     expect(fb.campaigns[0].spend).toMatchObject({ state: "incomplete", value: 90 });
     expect(fb.campaigns[0].spend.note).toMatch(/Mar 29 to Apr 4, 2025.*Apr 26 to May 2, 2025.*not included/);
+    // The tile states what the figures include, not the selected month: three whole weeks, with the gaps named.
+    const inApril = [{ start: "2025-04-05", end: "2025-04-11" }, { start: "2025-04-12", end: "2025-04-18" }, { start: "2025-04-19", end: "2025-04-25" }];
+    expect(fb.coverage.spend).toEqual({ periods: inApril, gaps: [{ start: "2025-04-01", end: "2025-04-04" }, { start: "2025-04-26", end: "2025-04-30" }], complete: false });
+    expect(fb.coverage.purchases).toEqual(fb.coverage.spend);
     // Completed work: a week running past April counts by the share of its days inside it.
     const { activitiesInPeriod } = await import("../server/routes/reports");
     const acts = (await activitiesInPeriod("sb", apr.start, apr.end)).filter((a: any) => a.name.startsWith("Daily posts"));
@@ -161,6 +165,9 @@ describe("calendar-day counting across a month", () => {
     fb = (await call("viewer", "GET", `/business/sb/advertising?start=${apr.start}&end=${apr.end}`)).body.platforms.find((p: any) => p.platform === "facebook");
     expect(fb.totals.spend).toMatchObject({ state: "value", value: 150, note: "Month total from the EOS scorecard" });
     expect(fb.totals.roas.state).toBe("missing");
+    // Spend now covers the whole month (the month total); CPA/ROAS are withheld, so they claim no coverage.
+    expect(fb.coverage.spend).toEqual({ periods: [{ start: "2025-04-01", end: "2025-04-30" }], gaps: [], complete: true });
+    expect(fb.coverage.purchases).toBeNull();
     // Unchanged spreadsheet: nothing written. A changed figure is a correction of that month.
     expect((await runSheetSync(eosSrc, "manual", "t", async () => eos(10000) as any) as any).receipts.every((r: any) => r.outcome === "unchanged")).toBe(true);
     await runSheetSync(eosSrc, "manual", "t", async () => eos(10000, 175) as any);
