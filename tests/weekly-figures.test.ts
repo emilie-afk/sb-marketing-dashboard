@@ -87,6 +87,12 @@ describe("weekly figures in the dashboard", () => {
     expect((await card("sb", "ad_spend")).value).toMatchObject({ state: "value", value: 1700 });
     // Counts for the week win over the reported rate.
     expect((await card("sb", "conversion_rate")).value).toMatchObject({ state: "value", value: 0.009 });
+    // Provenance comes from the observations actually used: the scorecard's discarded week is not named.
+    expect((await card("sb", "ad_spend")).sources.map((s: any) => s.id)).toEqual(["submission.api"]);
+    expect((await card("sb", "conversion_rate")).sources.map((s: any) => s.id)).toEqual(["submission.api"]);
+    // Before the weekly report arrived the scorecard was named (checked on a week only the scorecard has).
+    await eosWeek("sb", "2030-10-26", "2030-11-01", [{ metric: "ad_spend", value: 900 }], "b");
+    expect((await card("sb", "ad_spend", { start: "2030-10-26", end: "2030-11-01" })).sources.map((s: any) => s.id)).toEqual(["sheet.eos_scorecard"]);
     // Two sources of the same rank still conflict.
     const t2 = (await call("admin", "POST", "/settings/automation-clients", { label: "Other", sources: ["weekly_report"], businesses: ["p2s"] })).body.token as string;
     await call(null, "POST", "/submissions", { ...envelope("wr-p2s-a", "p2s", wk), records: { observations: [{ metric: "ad_spend", value: 210 }] } }, { authorization: `Bearer ${t2}` });

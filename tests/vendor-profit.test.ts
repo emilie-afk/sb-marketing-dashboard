@@ -209,7 +209,8 @@ describe("Vendors table on a real database", () => {
     expect(r.period).toEqual({ start: "2026-11-14", end: "2026-11-20" });
     expect(r.vendorProfit.range).toEqual({ start: "2026-11-16", end: "2026-11-22" });
     expect(r.vendorProfit.salesRange).toEqual({ start: "2026-11-14", end: "2026-11-20" });
-    expect(r.vendorProfit.datesNote).toMatch(/selected dates, Nov 16 to 22, 2026.*nearest saved sales report, Nov 14 to 20, 2026/);
+    expect(r.vendorProfit.datesNote).toMatch(/No sales report is saved for Nov 16 to 22, 2026\. Revenue, orders, units and change below are from the nearest saved report, Nov 14 to 20, 2026, so they cover different dates from the gross profit and margin \(Nov 16 to 22, 2026\)/);
+    expect(r.vendorProfit).toMatchObject({ range: { start: "2026-11-16", end: "2026-11-22" }, salesRange: { start: "2026-11-14", end: "2026-11-20" } });
     const a = r.vendors.find((x: any) => x.name === "Store A");
     expect(a.grossProfit.value).toBe(70);                        // Nov 16–22 from the GP week of Nov 16 (7 × 10)
     expect(a.profitNote).toMatch(/Gross Profit \(Nov 16 to 22, 2026\)/);
@@ -280,7 +281,10 @@ describe("vendor GP columns never fall back to the sales reports' product costs"
     const gap: any = await productsAndVendors("sb", { start: "2026-11-17", end: "2026-11-23" }, null);
     expect(gap.exact).toBe(false);
     expect(gap.vendorProfit.covered).toBe(false);
-    expect(gap.vendorProfit.note).toMatch(/Nov 23, 2026/);
+    // The note names the days that are in and the days that are not, never only the gap.
+    expect(gap.vendorProfit.note).toBe("Gross Profit has published vendor figures for Nov 17 to 22, 2026 only; Nov 23, 2026 isn't published yet, so profit for Nov 17 to 23, 2026 isn't shown.");
+    const none: any = await productsAndVendors("sb", { start: "2026-12-07", end: "2026-12-13" }, null);
+    expect(none.vendorProfit.note).toMatch(/hasn't published vendor figures for any day of Dec 7 to 13, 2026 yet/);
     expectWithheld(storeA(gap));
   });
 });

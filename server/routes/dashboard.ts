@@ -1,4 +1,6 @@
 import { GP_SCOPE, GP_SCOPE_LABEL, GP_SOURCE_ID } from "../adapters/grossProfit";
+import { PB_SOURCE_ID } from "../adapters/plantBreakdown";
+import { TT_SOURCE_ID } from "../adapters/taskTracker";
 import { CG_SCOPE, CG_SOURCE_ID, corporateSampleSignups, corporateWorkflow } from "../adapters/corporateGifting";
 import type { Router } from "../router";
 import { trackerWorkRows } from "../trackerTasks";
@@ -69,6 +71,13 @@ export async function defaultRange(): Promise<DateRange | null> {
   return d?.e ? { start: addDays(d.e, -6), end: d.e } : null;
 }
 
+/** One app or sheet: its name and when it last sent data (Task Tracker publishes snapshots instead of import runs). */
+export async function sourceRef(id: string): Promise<{ id: string; label: string; updatedAt: string | null } | null> {
+  return one(`select s.id, s.label, coalesce((select max(collected_at) from import_runs r where r.source_id = s.id and r.outcome = 'accepted'),
+                case when s.id = 'pull.task_tracker' then (select max(generated_at) from tracker_snapshots) end) as "updatedAt"
+                from source_connections s where s.id = $1`, [id]);
+}
+
 export async function sourceStatus() {
   const rows = await query(
     `select id, label, business_id, kind, status, blocked_reason, last_success_at, last_failure_at, last_error,
@@ -120,6 +129,19 @@ export async function businessHeadline(b: string, range: DateRange, compare: Com
   const metrics = [];
   for (const k of HEADLINE[b]) metrics.push(await compared(b, k, "all", range, compare));
   return metrics;
+}
+
+/** The periods actually included and the days of the range no included period covers (as date ranges). */
+export function includedAndGaps(range: DateRange, periods: DateRange[]) {
+  const uniq = [...new Map(periods.map((p) => [`${p.start}|${p.end}`, p])).values()].sort((a, b) => a.start.localeCompare(b.start) || a.end.localeCompare(b.end));
+  const have = new Set(uniq.flatMap((p) => eachDay({ start: p.start < range.start ? range.start : p.start, end: p.end > range.end ? range.end : p.end })));
+  const gaps: DateRange[] = [];
+  for (const d of eachDay(range)) {
+    if (have.has(d)) continue;
+    const last = gaps[gaps.length - 1];
+    if (last && addDays(last.end, 1) === d) last.end = d; else gaps.push({ start: d, end: d });
+  }
+  return { periods: uniq, gaps, complete: gaps.length === 0 };
 }
 
 export async function advertising(b: string | null, range: DateRange, includeZero = false) {
@@ -205,7 +227,10 @@ export async function advertising(b: string | null, range: DateRange, includeZer
   // Exact month totals per platform (the EOS scorecard's month columns) replace the sum of whole weeks.
   for (const g of groups.values()) {
     const m = await metricValue(g.business, "ad_spend", `platform:${g.platform}`, range);
-    if (m.coverage.status === "supported" && (m.coverage.granularity === "month" || m.coverage.granularity === "day") && m.value.value !== null) g.monthSpend = { ...m.value, note: m.coverage.granularity === "month" ? "Month total from the EOS scorecard" : m.value.note };
+    if (m.coverage.status === "supported" && (m.coverage.granularity === "month" || m.coverage.granularity === "day") && m.value.value !== null) {
+      g.monthSpend = { ...m.value, note: m.coverage.granularity === "month" ? "Month total from the EOS scorecard" : m.value.note };
+      g.monthSpendPeriods = m.coverage.periods.map((p) => ({ start: p.start, end: p.end }));
+    }
   }
   return [...groups.values()].map((g) => {
     // Platform totals only when every campaign shares the same acquisition event and attribution.
@@ -220,11 +245,18 @@ export async function advertising(b: string | null, range: DateRange, includeZer
       : events.size === 1 && !g.campaigns.some((c: any) => c.mixed)
       ? { spend, cpa: purchaseCpa(spend, sumFigs(g.campaigns.map((c: any) => c._acq))), roas: ratio(sumFigs(g.campaigns.map((c: any) => c._val)), spend) }
       : { spend, cpa: missing("Campaigns use different acquisition events or attribution"), roas: missing("Campaigns use different attribution") };
-    delete g.monthSpend;
+    const spendPeriods: DateRange[] = g.monthSpendPeriods ?? [];
+    delete g.monthSpend; delete g.monthSpendPeriods;
     g.campaigns.forEach((c: any) => { delete c._acq; delete c._val; delete c.mixed; });
-    const weeks = [...new Map(g.campaigns.flatMap((c: any) => c.periods).map((p: any) => [p.start + p.end, p])).values()].sort((a: any, b: any) => (a.start < b.start ? -1 : 1));
+    const weeks = [...new Map(g.campaigns.flatMap((c: any) => c.periods).map((p: any) => [p.start + p.end, p])).values()].sort((a: any, b: any) => (a.start < b.start ? -1 : 1)) as DateRange[];
     g.campaigns.forEach((c: any) => { delete c.periods; });
-    return { ...g, totals, period: range, reportedPeriods: weeks };
+    // What the figures actually cover: spend may be a month total while purchases (CPA, ROAS) come from the
+    // campaign weeks, so each gets its own included periods and gaps. Withheld CPA/ROAS has no coverage.
+    const coverage = {
+      spend: includedAndGaps(range, spendPeriods.length ? spendPeriods : weeks),
+      purchases: totals.cpa.value === null && totals.roas.value === null ? null : includedAndGaps(range, weeks),
+    };
+    return { ...g, totals, period: range, reportedPeriods: weeks, coverage };
   });
 }
 
@@ -258,6 +290,9 @@ export async function workSummary(b: string | null, today: string) {
        from activities a where a.status = 'active' and ($1::text is null or a.business_id = $1) and a.period_end >= ($2::date - 35) order by a.period_end desc, a.name limit 60`, [b, today]);
   const soon = addDays(today, 7);
   return {
+    // The dates each list covers, and when Task Tracker last published, so tracker items show their period.
+    windows: { dueSoon: { start: today, end: soon }, recentlyCompleted: { start: addDays(today, -14), end: today }, activitiesFrom: addDays(today, -35) },
+    trackerSource: tracker.length ? await sourceRef(TT_SOURCE_ID) : null,
     inProgress: rows.filter((r) => r.status === "in_progress"),
     dueSoon: rows.filter((r) => r.status !== "done" && r.due_date && r.due_date <= soon),
     overdue: rows.filter((r) => r.status !== "done" && r.due_date && r.due_date < today),
@@ -348,7 +383,7 @@ export async function productsAndVendors(b: string, requested: DateRange, compar
     ? vendorProfitWithheld(`Gross Profit doesn't split vendor profit by ${unsupported.join(" or ")}, so gross profit and margin are not shown while that filter is on. Clear it to see vendor profit for ${formatRange(requested)}.`)
     : await vendorProfitFor(b, requested);
   const profitDatesNote = nearest && !unsupported.length
-    ? `Gross profit and margin are for the selected dates, ${formatRange(requested)}. Revenue, orders and units are from the nearest saved sales report, ${formatRange(range)}.`
+    ? `No sales report is saved for ${formatRange(requested)}. Revenue, orders, units and change below are from the nearest saved report, ${formatRange(range)}, so they cover different dates from the gross profit and margin (${formatRange(requested)}).`
     : null;
   const vendorRows = [...vendors.values()].map((v) => {
     const revenue = sumFigs(v.rows.map((r: any) => r.revenueFig));
@@ -373,7 +408,10 @@ export async function productsAndVendors(b: string, requested: DateRange, compar
   const moved = products.filter((p) => p.change.absolute !== null && !p.isNew);
   const channels = [...new Set(cur.map((r) => r.channel_scope))];
   return {
+    // Where each part comes from and its dates: sales from Plant Revenue Breakdown, profit from Gross Profit.
+    salesSource: await sourceRef(PB_SOURCE_ID),
     vendorProfit: { covered: vp.covered, gaps: vp.gaps, note: vp.note, range: requested, salesRange: range, datesNote: profitDatesNote, withheld: unsupported.length > 0,
+      salesSource: await sourceRef(PB_SOURCE_ID), profitSource: await sourceRef(GP_SOURCE_ID),
       scopeNote: vp.covered && channels.some((c) => c !== "channel:shopify_report")
         ? `Gross profit covers Shopify store sales only; revenue here also includes ${channels.filter((c) => c !== "channel:shopify_report").map((c) => c.replace(/^channel:/, "")).join(", ")}.` : null },
     period: range, requested, exact: !nearest, nearestNote: nearest?.note ?? null, comparison: cmp, scopeLabel: rankingScopeLabel(channels), channels,

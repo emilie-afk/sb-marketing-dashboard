@@ -33,7 +33,9 @@ export function withCompleteness(v: Fig, completeness: string[]): Fig {
   return flag ? { ...v, flag } : v;
 }
 
-export type MetricResult = { key: string; label: string; unit: Unit; value: Fig & { display?: string }; coverage: CoverageResult; timezone: string | null; covered: DateRange | null };
+export type MetricResult = { key: string; label: string; unit: Unit; value: Fig & { display?: string }; coverage: CoverageResult; timezone: string | null; covered: DateRange | null;
+  /** The sources of the observations the value was calculated from. */
+  sourceIds?: string[] };
 
 /**
  * Which source a figure is taken from when more than one reports the same metric for the same period. Lower wins.
@@ -50,7 +52,7 @@ export function preferSources<T extends { metric_key: string; period_start: stri
 }
 
 /** Base metric total over a range, or a typed reason why it cannot be given. */
-export function baseTotal(rows: ObsRow[], metric: string, range: DateRange): { value: Fig; coverage: CoverageResult; timezone: string | null; covered: DateRange | null } {
+export function baseTotal(rows: ObsRow[], metric: string, range: DateRange): { value: Fig; coverage: CoverageResult; timezone: string | null; covered: DateRange | null; sourceIds: string[] } {
   const mine = preferSources(rows.filter((r) => r.metric_key === metric));
   // The same figure for the same period from more than one source is never added together.
   const seen = new Map<string, Set<string>>();
@@ -60,18 +62,19 @@ export function baseTotal(rows: ObsRow[], metric: string, range: DateRange): { v
   }
   if ([...seen.values()].some((v) => v.size > 1)) {
     const cov: CoverageResult = { status: "unsupported", reason: "Reported by more than one source for the same period" };
-    return { value: missing(cov.reason), coverage: cov, timezone: null, covered: null };
+    return { value: missing(cov.reason), coverage: cov, timezone: null, covered: null, sourceIds: [] };
   }
   const avail: (AvailablePeriod & { row: ObsRow })[] = mine.map((r) => ({ start: r.period_start, end: r.period_end, granularity: r.granularity, completeness: r.completeness, known: r.value_state === "value", row: r }));
   const cov = resolveCoverage(range, avail);
-  if (cov.status === "unsupported") return { value: missing(cov.reason), coverage: cov, timezone: null, covered: null };
+  if (cov.status === "unsupported") return { value: missing(cov.reason), coverage: cov, timezone: null, covered: null, sourceIds: [] };
   const used = (cov.periods as typeof avail).map((p) => p.row);
   let v = sumFigs(used.map((r) => ({ state: r.value_state, value: r.value })));
   if (cov.status === "gaps" && v.state === "value") v = { state: "incomplete", value: v.value, note: cov.note };
   v = withCompleteness(v, used.map((r) => r.completeness));
   const tz = used[0]?.timezone ?? null;
   const covered = used.length ? { start: used[0].period_start, end: used[used.length - 1].period_end } : null;
-  return { value: v, coverage: cov, timezone: tz, covered };
+  // Provenance: only the observations actually summed (a lower-ranked source that lost to another is not named).
+  return { value: v, coverage: cov, timezone: tz, covered, sourceIds: [...new Set(used.map((r) => r.source_id))] };
 }
 
 /** A metric (base or derived) for a business, scope and range. Derived ratios use matching sums. */
@@ -88,12 +91,12 @@ export async function metricValue(business: string, key: string, scope: string, 
     const rows = await observationsFor(business, [key], scope, range);
     const exact = rows.filter((r) => r.period_start === range.start && r.period_end === range.end);
     const cov = resolveCoverage(range, rows.map((r) => ({ start: r.period_start, end: r.period_end, granularity: r.granularity })));
-    if (exact.length === 1) return { key, label: d.label, unit: d.unit, value: { state: exact[0].value_state, value: exact[0].value, note: "As reported, at its original scope" }, coverage: cov, timezone: exact[0].timezone, covered: range };
+    if (exact.length === 1) return { key, label: d.label, unit: d.unit, value: { state: exact[0].value_state, value: exact[0].value, note: "As reported, at its original scope" }, coverage: cov, timezone: exact[0].timezone, covered: range, sourceIds: [exact[0].source_id] };
     return { key, label: d.label, unit: d.unit, value: missing("Reported ratios are shown only for their exact original period"), coverage: cov, timezone: null, covered: null };
   }
   if (key === "margin") {
     const g = grossMarginFromRows(await marginRows(business, scope, range), range);
-    return { key, label: d.label, unit: d.unit, value: g.value, coverage: g.coverage, timezone: g.timezone, covered: g.covered };
+    return { key, label: d.label, unit: d.unit, value: g.value, coverage: g.coverage, timezone: g.timezone, covered: g.covered, sourceIds: g.sourceIds };
   }
   const rows = await observationsFor(business, [d.numerator!, d.denominator!, key], scope, range);
   // A rate reported for exactly this month (the EOS scorecard's month column) is used as reported: its counts are
@@ -102,7 +105,7 @@ export async function metricValue(business: string, key: string, scope: string, 
   if (monthRate.length === 1 && key !== "cpa" && key !== "roas") {
     const r = monthRate[0];
     const value = withCompleteness({ state: r.value_state, value: r.value, note: "Month figure from the EOS scorecard" }, [r.completeness]);
-    return { key, label: d.label, unit: d.unit, value, coverage: { status: "supported", granularity: "month", periods: [{ start: r.period_start, end: r.period_end, granularity: "month" }], partial: false }, timezone: r.timezone, covered: range };
+    return { key, label: d.label, unit: d.unit, value, coverage: { status: "supported", granularity: "month", periods: [{ start: r.period_start, end: r.period_end, granularity: "month" }], partial: false }, timezone: r.timezone, covered: range, sourceIds: [r.source_id] };
   }
   const n = baseTotal(rows, d.numerator!, range), m = baseTotal(rows, d.denominator!, range);
   const value = key === "cpa" ? purchaseCpa(n.value, m.value) : ratio(n.value, m.value);
@@ -113,13 +116,14 @@ export async function metricValue(business: string, key: string, scope: string, 
     if (weekRate.length === 1) {
       const r = weekRate[0];
       const v = withCompleteness({ state: r.value_state, value: r.value, note: "Week figure from the EOS scorecard" }, [r.completeness]);
-      return { key, label: d.label, unit: d.unit, value: v, coverage: { status: "supported", granularity: "week", periods: [{ start: r.period_start, end: r.period_end, granularity: "week" }], partial: false }, timezone: r.timezone, covered: range };
+      return { key, label: d.label, unit: d.unit, value: v, coverage: { status: "supported", granularity: "week", periods: [{ start: r.period_start, end: r.period_end, granularity: "week" }], partial: false }, timezone: r.timezone, covered: range, sourceIds: [r.source_id] };
     }
   }
-  return { key, label: d.label, unit: d.unit, value, coverage: n.coverage.status !== "supported" ? n.coverage : m.coverage, timezone: n.timezone ?? m.timezone, covered: n.covered };
+  return { key, label: d.label, unit: d.unit, value, coverage: n.coverage.status !== "supported" ? n.coverage : m.coverage, timezone: n.timezone ?? m.timezone, covered: n.covered,
+    sourceIds: value.value === null ? [] : [...new Set([...n.sourceIds, ...m.sourceIds])] };
 }
 
-export type Latest = { period: DateRange; granularity: string; value: Fig; outside: DateRange[]; earlier?: boolean };
+export type Latest = { period: DateRange; granularity: string; value: Fig; outside: DateRange[]; earlier?: boolean; sourceIds?: string[] };
 export type Compared = MetricResult & { prior: Fig; priorRange: DateRange | null; change: Change; partialNote?: string; latest?: Latest };
 
 /** How far back an earlier reported period is still offered as "latest reported" (about two months). */
@@ -140,7 +144,7 @@ export async function latestFigure(business: string, key: string, scope: string,
       const outside: DateRange[] = [];
       if (p.start < range.start) outside.push({ start: p.start, end: addDays(range.start, -1) });
       if (p.end > range.end) outside.push({ start: addDays(range.end, 1), end: p.end });
-      return { period: p, granularity: r.coverage.granularity, value: r.value, outside };
+      return { period: p, granularity: r.coverage.granularity, value: r.value, outside, sourceIds: r.sourceIds };
     }
   }
   if (near.length) return undefined;
@@ -156,13 +160,29 @@ export async function latestFigure(business: string, key: string, scope: string,
   for (const p of periods) {
     const r = await metricValue(business, key, scope, p);
     if (r.value.state === "value" && r.value.value !== null && r.coverage.status === "supported")
-      return { period: p, granularity: r.coverage.granularity, value: r.value, outside: [], earlier: true };
+      return { period: p, granularity: r.coverage.granularity, value: r.value, outside: [], earlier: true, sourceIds: r.sourceIds };
   }
   return undefined;
 }
 
+export type SourceRef = { id: string; label: string; updatedAt: string | null };
+/** Names (and last update) of the sources a figure was calculated from. */
+export async function sourceRefs(ids: string[]): Promise<SourceRef[]> {
+  if (!ids.length) return [];
+  return query<SourceRef>(
+    `select s.id, s.label, (select max(r.collected_at) from import_runs r where r.source_id = s.id and r.outcome = 'accepted') as "updatedAt"
+       from source_connections s where s.id = any($1::text[]) order by s.label`, [ids]);
+}
+
 /** Current vs comparison. For partial current coverage the comparison uses the same elapsed days. */
-export async function compared(business: string, key: string, scope: string, range: DateRange, kind: ComparisonKind | null): Promise<Compared> {
+export async function compared(business: string, key: string, scope: string, range: DateRange, kind: ComparisonKind | null): Promise<Compared & { sources: SourceRef[] }> {
+  const r = await comparedInner(business, key, scope, range, kind);
+  // The figure shown names its own sources: the current value's, or the latest reported figure's when that is shown.
+  const ids = r.value.value !== null ? r.sourceIds ?? [] : r.latest?.sourceIds ?? [];
+  return { ...r, sources: await sourceRefs(ids) };
+}
+
+async function comparedInner(business: string, key: string, scope: string, range: DateRange, kind: ComparisonKind | null): Promise<Compared> {
   const defs = await metricDefs();
   const d = defs.get(key)!;
   const cur = await metricValue(business, key, scope, range);
@@ -242,7 +262,7 @@ export async function marginRows(business: string, scope: string, range: DateRan
 const unavailable = (note: string): Fig => ({ state: "missing", value: null, note });
 const owner = (r: MarginRow) => `${r.source_id}|${r.submitter}|${r.submission_source}`;
 
-export function grossMarginFromRows(rows: MarginRow[], range: DateRange): { value: Fig; coverage: CoverageResult; timezone: string | null; covered: DateRange | null } {
+export function grossMarginFromRows(rows: MarginRow[], range: DateRange): { value: Fig; coverage: CoverageResult; timezone: string | null; covered: DateRange | null; sourceIds?: string[] } {
   const profit = rows.filter((r) => r.metric_key === "gross_profit");
   const inRange = profit.filter((r) => periodWithin({ start: r.period_start, end: r.period_end, granularity: r.granularity }, range));
   const periodOwners = new Map<string, Set<string>>();
@@ -254,7 +274,7 @@ export function grossMarginFromRows(rows: MarginRow[], range: DateRange): { valu
   if (cov.status === "unsupported") return { value: unavailable(cov.reason), coverage: cov, timezone: null, covered: null };
   const used = (cov.periods as typeof avail).map((p) => p.row);
   const covered = used.length ? { start: used[0].period_start, end: used[used.length - 1].period_end } : null;
-  const done = (v: Fig) => ({ value: v, coverage: cov, timezone: used[0]?.timezone ?? null, covered });
+  const done = (v: Fig) => ({ value: v, coverage: cov, timezone: used[0]?.timezone ?? null, covered, sourceIds: v.value === null ? [] : [...new Set(used.map((r) => r.source_id))] });
   if (new Set(used.map(owner)).size > 1) return done(unavailable("Gross profit for this period comes from more than one integration"));
   const bases: MarginRow[] = [];
   for (const p of used) {

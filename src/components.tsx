@@ -3,6 +3,28 @@ import { fmt, ChangeText, range, BUSINESS_NAMES, PLATFORM_NAMES, money, when } f
 import type { Unit } from "../shared/metrics";
 import { COMPARISON_LABELS } from "../shared/dates";
 
+type Src = { label: string; updatedAt: string | null };
+type Cov = { periods: { start: string; end: string }[]; gaps: { start: string; end: string }[]; complete: boolean };
+const ranges = (ps: { start: string; end: string }[]) => ps.length > 5 ? `${ps.slice(0, 4).map(range).join(", ")} and ${ps.length - 4} more` : ps.map(range).join(", ");
+/** The periods advertising figures actually include, and the days not reported. Spend and CPA/ROAS can differ. */
+export function AdCoverage({ c }: { c?: { spend: Cov; purchases: Cov | null } }) {
+  if (!c) return null;
+  const same = !!c.purchases && JSON.stringify(c.purchases) === JSON.stringify(c.spend);
+  const line = (label: string, x: Cov) => <div className="asof" title="The periods these figures include">
+    {label}: {x.periods.length ? ranges(x.periods) : "none reported"}{x.gaps.length ? <> · <b>not reported: {ranges(x.gaps)}</b></> : null}</div>;
+  return <>{line(same ? "Spend, CPA and ROAS" : "Spend", c.spend)}{c.purchases && !same && line("CPA and ROAS", c.purchases)}</>;
+}
+/** Where figures from another app or sheet come from, the dates they are for, and when that source last sent data. */
+export function SourceLine({ sources, period, what = "Figures for" }: { sources?: (Src | null)[] | null; period?: { start: string; end: string } | null; what?: string }) {
+  const list = (sources ?? []).filter(Boolean) as Src[];
+  if (!list.length && !period) return null;
+  return <div className="source-line">
+    {list.length > 0 && <>From {list.map((s) => s.label).join(" and ")}</>}
+    {period && <>{list.length ? " · " : ""}{what} {range(period)}</>}
+    {list.some((s) => s.updatedAt) && <> · last updated {list.filter((s) => s.updatedAt).map((s) => when(s.updatedAt)).join(", ")}</>}
+  </div>;
+}
+
 export function MetricTile({ m }: { m: any }) {
   const cov = m.coverage;
   const tz = m.timezone ? ` (${tzShort(m.timezone)})` : "";
@@ -15,6 +37,7 @@ export function MetricTile({ m }: { m: any }) {
       <div className="k">{m.label}</div>
       <div className={`v ${m.value.state !== "value" ? "na" : ""}`} title={m.value.note ?? ""}>{fmt({ ...m.value, flag: undefined }, m.unit)}</div>
       {m.covered && <div className="asof" title="The dates this figure actually covers">Data: {range(m.covered)}{tz}</div>}
+      {m.sources?.length > 0 && <div className="asof" title={m.sources.map((s: any) => `${s.label}: last updated ${s.updatedAt ? when(s.updatedAt) : "unknown"}`).join("\n")}>From {m.sources.map((s: any) => s.label).join(" and ")}</div>}
       {m.value.flag && <span className="chip warn">{m.value.flag}</span>}
       {m.latest && (
         <div className="latest">
@@ -118,6 +141,7 @@ export function AdvertisingBlock({ platforms, showBusiness = true }: { platforms
                 <div className="k">{PLATFORM_NAMES[p.platform] ?? p.platform}</div>
                 <div className="v">{fmt(p.totals.spend, "currency")}</div>
                 <div className="sub">CPA {fmt(p.totals.cpa, "currency")} · ROAS {fmt(p.totals.roas, "multiple")}</div>
+                <AdCoverage c={p.coverage} />
               </div>))}
           </div>
           {ps.map((p) => (
@@ -164,13 +188,14 @@ export function WorkBlock({ work }: { work: any }) {
     ? <ul className="list">{items.slice(0, 8).map((t: any) => <li key={`${t.id}${t.due_date}`}><b>{t.title}</b>{t.source === "tracker" && <span className="chip muted" style={{ marginLeft: 6 }}>Task Tracker</span>}<div className="sub">{BUSINESS_NAMES[t.business_id]}{t.owner ? ` · ${t.owner}` : ""}{t.due_date ? ` · due ${t.due_date}` : ""}</div></li>)}</ul>
     : <div className="sub">{empty}</div>;
   return (
+    <>{work.trackerSource && <SourceLine sources={[work.trackerSource]} what="" />}
     <div className="grid g4">
       <div className="card flat"><h3>In progress</h3><T items={work.inProgress} empty="Nothing in progress." /></div>
-      <div className="card flat"><h3>Due in 7 days</h3>{work.overdue.length > 0 && <div className="chip bad">{work.overdue.length} overdue</div>}<T items={work.dueSoon} empty="No deadlines this week." /></div>
+      <div className="card flat"><h3>Due in 7 days</h3>{work.windows && <div className="sub">{range(work.windows.dueSoon)}</div>}{work.overdue.length > 0 && <div className="chip bad">{work.overdue.length} overdue</div>}<T items={work.dueSoon} empty="No deadlines this week." /></div>
       <div className="card flat"><h3>Waiting</h3><T items={work.waiting} empty="Nothing waiting." /></div>
-      <div className="card flat"><h3>Recently completed</h3><T items={work.recentlyCompleted} empty="No completed tasks in the last 14 days." />
+      <div className="card flat"><h3>Recently completed</h3>{work.windows && <div className="sub">{range(work.windows.recentlyCompleted)}</div>}<T items={work.recentlyCompleted} empty="No completed tasks in the last 14 days." />
         {work.activities.length > 0 && <><h3 style={{ marginTop: 10 }}>Activities</h3><ActivityList items={work.activities.slice(0, 6)} /></>}</div>
-    </div>
+    </div></>
   );
 }
 
@@ -188,6 +213,7 @@ export function ProductsBlock({ p, onVendor }: { p: any; onVendor?: (id: string)
   return (
     <div>
       {p.exact === false && p.nearestNote && <div className="state warn" style={{ marginBottom: 8 }}>{p.nearestNote}</div>}
+      <SourceLine sources={[p.salesSource]} period={p.period} what="Sales report for" />
       <div className="sub" style={{ marginBottom: 8 }}>{p.scopeLabel}. Of {p.costCoverage.products} products, {p.costCoverage.missingCost} have no cost (no gross profit shown, never zero) and {p.costCoverage.partialCost} have partial costs (profit labelled incomplete). Profit leaders rank complete figures only.</div>
       <div className="grid g4">
         <div className="card flat"><h3>Revenue leaders</h3><PT rows={p.revenueLeaders} value={(r) => money(r.revenue)} /></div>
@@ -201,14 +227,24 @@ export function ProductsBlock({ p, onVendor }: { p: any; onVendor?: (id: string)
   );
 }
 
-export function VendorTable({ vendors, onVendor, profit }: { vendors: any[]; onVendor?: (id: string) => void; profit?: { covered: boolean; note: string; datesNote?: string | null; scopeNote?: string | null } }) {
+export function VendorTable({ vendors, onVendor, profit }: { vendors: any[]; onVendor?: (id: string) => void;
+  profit?: { covered: boolean; note: string; datesNote?: string | null; scopeNote?: string | null; range?: { start: string; end: string }; salesRange?: { start: string; end: string };
+    salesSource?: Src | null; profitSource?: Src | null } }) {
+  // Each column group names its own dates, so sales from another report are never read as the selected dates.
+  const sales = profit?.salesRange ?? profit?.range, gp = profit?.range;
+  const differ = !!sales && !!gp && (sales.start !== gp.start || sales.end !== gp.end);
   return (
     <div className="table-wrap">
+      {profit?.datesNote && <div className="state warn" style={{ margin: "0 0 6px" }}>{profit.datesNote}</div>}
       {profit && !profit.covered && profit.note && <div className="sub" style={{ margin: "0 0 6px" }}>Gross profit and margin: {profit.note}</div>}
-      {profit?.datesNote && <div className="sub" style={{ margin: "0 0 6px" }}>{profit.datesNote}</div>}
       {profit?.scopeNote && <div className="sub" style={{ margin: "0 0 6px" }}>{profit.scopeNote}</div>}
       <table>
-      <thead><tr><th>Vendor</th><th className="n">Revenue</th><th className="n">Orders</th><th className="n">Units</th><th className="n">Gross profit</th><th className="n">Margin</th><th className="n">Abs change</th><th className="n">% change</th></tr></thead>
+      <thead>
+        {sales && gp && <tr className="period-row"><th />
+          <th className="n" colSpan={3}>Sales{profit?.salesSource ? ` (${profit.salesSource.label})` : ""} · {range(sales)}{differ ? " (nearest saved report)" : ""}</th>
+          <th className="n" colSpan={2}>Profit{profit?.profitSource ? ` (${profit.profitSource.label})` : ""} · {range(gp)}</th>
+          <th className="n" colSpan={2}>Change{differ ? ` · ${range(sales)}` : ""}</th></tr>}
+        <tr><th>Vendor</th><th className="n">Revenue</th><th className="n">Orders</th><th className="n">Units</th><th className="n">Gross profit</th><th className="n">Margin</th><th className="n">Abs change</th><th className="n">% change</th></tr></thead>
       <tbody>{vendors.map((v) => (
         <tr key={v.id ?? v.name} className={onVendor && v.id ? "clickable" : ""} onClick={() => v.id && onVendor?.(v.id)}>
           <td><b>{v.name}</b>
@@ -222,7 +258,11 @@ export function VendorTable({ vendors, onVendor, profit }: { vendors: any[]; onV
           <td className={`n ${v.change.sentiment}`}>{v.change.absolute === null ? "No comparison" : `${v.change.absolute >= 0 ? "+" : "-"}${money(Math.abs(v.change.absolute))}`}</td>
           <td className={`n ${v.change.sentiment}`}>{v.change.percent === null ? (v.change.label === "new" ? "New" : "N/A") : `${v.change.percent >= 0 ? "+" : ""}${v.change.percent.toFixed(1)}%`}</td>
         </tr>))}</tbody>
-    </table></div>
+    </table>
+    {(profit?.salesSource || profit?.profitSource) && <div className="source-line">
+      {profit?.salesSource && <>Sales from {profit.salesSource.label}{profit.salesSource.updatedAt ? `, last updated ${when(profit.salesSource.updatedAt)}` : ""}. </>}
+      {profit?.profitSource && <>Profit from {profit.profitSource.label}{profit.profitSource.updatedAt ? `, last updated ${when(profit.profitSource.updatedAt)}` : ""}.</>}
+    </div>}</div>
   );
 }
 
@@ -239,4 +279,28 @@ export function PeriodBar({ start, end, compare, onChange, note }: { start: stri
       {note && <span className="sub">{note}</span>}
     </div>
   );
+}
+
+/** One vendor's drawer: sales from the sales report, gross profit and margin from Gross Profit, each with its own source and dates. */
+export function VendorDetail({ v }: { v: any }) {
+  const vend = v.vendors[0];
+  return (<>
+          <h2>{vend?.name ?? "Vendor"}</h2><p className="sub">{v.scopeLabel}. Sales {range(v.period)}{v.exact === false ? " (nearest saved report)" : ""}.</p>
+          <SourceLine sources={[v.salesSource]} />
+          {v.vendorProfit?.datesNote && <div className="state warn" style={{ marginBottom: 8 }}>{v.vendorProfit.datesNote}</div>}
+          {v.vendorProfit && !v.vendorProfit.covered && v.vendorProfit.note && <div className="sub" style={{ marginBottom: 8 }}>Gross profit and margin: {v.vendorProfit.note}</div>}
+          {vend && <div className="grid g3" style={{ marginBottom: 12 }}>
+            <div className="metric"><div className="k">Revenue</div><div className="v">{fmt(vend.revenue, "currency")}</div>
+              <div className="asof">{v.salesSource ? `From ${v.salesSource.label} · ` : ""}{range(v.period)}</div></div>
+            <div className="metric"><div className="k">Gross profit</div><div className="v">{fmt(vend.grossProfit, "currency")}</div>
+              <div className="asof">{v.vendorProfit?.profitSource ? `From ${v.vendorProfit.profitSource.label} · ` : ""}{v.vendorProfit?.range ? range(v.vendorProfit.range) : ""}</div></div>
+            <div className="metric"><div className="k">Margin</div><div className="v">{fmt(vend.margin, "percent")}</div>
+              <div className="asof">{v.vendorProfit?.profitSource ? `From ${v.vendorProfit.profitSource.label} · ` : ""}{v.vendorProfit?.range ? range(v.vendorProfit.range) : ""}</div></div></div>}
+          <div className="table-wrap"><table><thead>
+            <tr className="period-row"><th colSpan={2} /><th className="n" colSpan={2}>Sales{v.salesSource ? ` (${v.salesSource.label})` : ""} · {range(v.period)}</th>
+              <th className="n" colSpan={2}>Profit from{v.salesSource ? ` ${v.salesSource.label}` : " the sales report's"} product costs · {range(v.period)}</th><th className="n">Change</th></tr>
+            <tr><th>Product</th><th>Category</th><th className="n">Revenue</th><th className="n">Units</th><th className="n">Gross profit</th><th className="n">Margin</th><th className="n">Change</th></tr></thead>
+            <tbody>{v.products.map((r: any) => <tr key={r.product_id}><td>{r.title}</td><td>{r.category}</td><td className="n">{money(r.revenue)}</td><td className="n">{r.units}</td>
+              <td className="n">{fmt(r.grossProfit, "currency")}</td><td className="n">{fmt(r.margin, "percent")}</td><td className={`n ${r.change.sentiment}`}>{r.isNew ? "New" : r.change.absolute === null ? "N/A" : `${r.change.absolute >= 0 ? "+" : "-"}${money(Math.abs(r.change.absolute))}`}</td></tr>)}</tbody></table></div>
+  </>);
 }

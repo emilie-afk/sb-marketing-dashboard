@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useApi, Async, Section, Tabs, range, money, fmt, api, Drawer, Unavailable, BUSINESS_NAMES, when } from "../lib";
-import { MetricTile, TrendPanel, AdvertisingBlock, PromotionList, WorkBlock, ProductsBlock, VendorTable, PeriodBar, ActivityList } from "../components";
+import { MetricTile, TrendPanel, AdvertisingBlock, PromotionList, WorkBlock, ProductsBlock, VendorTable, PeriodBar, ActivityList, SourceLine, VendorDetail } from "../components";
 import { periodQuery } from "./Overview";
 import { GiftLinkEditor, PromotionForm } from "./GiftCalendar";
 import { ListingReviews } from "./ListingReviews";
@@ -36,8 +36,9 @@ export function Business({ id, tab, period, setPeriod, role }: { id: string; tab
 }
 
 function usePeriodData(path: string, period: Period) { return useApi<any>(`${path}${periodQuery(period)}`, [period]); }
-const Bar = ({ d, setPeriod }: { d: any; setPeriod: (p: Period) => void }) => d.period
-  ? <PeriodBar start={d.period.start} end={d.period.end} compare={d.comparison?.kind ?? "previous_period"} onChange={(a, b, c) => setPeriod({ start: a, end: b, compare: c })} note={d.periodLabel ?? d.period.label} /> : null;
+// The date picker always shows the selected dates (d.requested when a page answered with a nearest report instead).
+const Bar = ({ d, setPeriod }: { d: any; setPeriod: (p: Period) => void }) => { const sel = d.requested ?? d.period; return sel
+  ? <PeriodBar start={sel.start} end={sel.end} compare={d.comparison?.kind ?? "previous_period"} onChange={(a, b, c) => setPeriod({ start: a, end: b, compare: c })} note={`Selected ${range(sel)}`} /> : null; };
 
 function Summary({ id, period, setPeriod }: { id: string; period: Period; setPeriod: (p: Period) => void }) {
   const s = usePeriodData(`/business/${id}/summary`, period);
@@ -62,8 +63,10 @@ function Sales({ id, period, setPeriod }: { id: string; period: Period; setPerio
   return <Async s={s}>{(d) => d.empty ? <div className="state unavailable">{d.message}</div> : (
     <>
       <Bar d={d} setPeriod={setPeriod} />
-      {!d.products.length ? <div className="state">No product-level sales for {d.periodLabel}. {id === "p2s" ? "P2S sales figures (Etsy and KDP) appear in the Summary tab." : ""}</div> : <>
-        <Section title="Best sellers" sub={`${d.scopeLabel}. ${d.periodLabel}.`}>
+      {!d.products.length ? <div className="state">No product-level sales for {range(d.requested ?? d.period)}. {id === "p2s" ? "P2S sales figures (Etsy and KDP) appear in the Summary tab." : ""}</div> : <>
+        {d.exact === false && d.nearestNote && <div className="state warn" style={{ marginBottom: 8 }}>{d.nearestNote}</div>}
+        <SourceLine sources={[d.salesSource]} period={d.period} what="Sales report for" />
+        <Section title="Best sellers" sub={`${d.scopeLabel}. ${range(d.period)}${d.exact === false ? " (nearest saved report)" : ""}.`}>
           <ProductTable rows={d.revenueLeaders} />
         </Section>
         <Section title="New products gaining sales"><ProductTable rows={d.newGaining} empty="No new products with sales in this period." /></Section>
@@ -104,7 +107,7 @@ function Vendors({ period, setPeriod, vendorId }: { period: Period; setPeriod: (
       <div className="toolbar">
         <label>Channel <select value={f.channel} onChange={(e) => setF({ ...f, channel: e.target.value })}><option value="">All available</option>{d.channels.map((c: string) => <option key={c}>{c}</option>)}</select></label>
         <label>Category <select value={f.category} onChange={(e) => setF({ ...f, category: e.target.value })}><option value="">All</option>{d.categories.map((c: string) => <option key={c}>{c}</option>)}</select></label>
-        <span className="sub">{d.scopeLabel}. {d.periodLabel}{d.comparison ? `, compared with ${range(d.comparison)}` : ""}.</span>
+        <span className="sub">{d.scopeLabel}. Sales {range(d.period)}{d.exact === false ? " (nearest saved report)" : ""}{d.comparison ? `, compared with ${range(d.comparison)}` : ""}.</span>
       </div>
       <Section title="Vendor comparison" sub="Measured results. Missing product costs show as missing, never as zero.">
         <VendorTable vendors={d.vendors} onVendor={(id) => (location.hash = `#/sb/vendors/${id}`)} profit={d.vendorProfit} />
@@ -117,16 +120,7 @@ function Vendors({ period, setPeriod, vendorId }: { period: Period; setPeriod: (
         </ul></div>
       </Section>
       {vendorId && <Drawer onClose={() => (location.hash = "#/sb/vendors")}>
-        <Async s={detail}>{(v) => { const vend = v.vendors[0]; return (<>
-          <h2>{vend?.name ?? "Vendor"}</h2><p className="sub">{v.scopeLabel}. {v.periodLabel}.</p>
-          {vend && <div className="grid g3" style={{ marginBottom: 12 }}>
-            <div className="metric"><div className="k">Revenue</div><div className="v">{fmt(vend.revenue, "currency")}</div></div>
-            <div className="metric"><div className="k">Gross profit</div><div className="v">{fmt(vend.grossProfit, "currency")}</div></div>
-            <div className="metric"><div className="k">Margin</div><div className="v">{fmt(vend.margin, "percent")}</div></div></div>}
-          <div className="table-wrap"><table><thead><tr><th>Product</th><th>Category</th><th className="n">Revenue</th><th className="n">Units</th><th className="n">Gross profit</th><th className="n">Margin</th><th className="n">Change</th></tr></thead>
-            <tbody>{v.products.map((r: any) => <tr key={r.product_id}><td>{r.title}</td><td>{r.category}</td><td className="n">{money(r.revenue)}</td><td className="n">{r.units}</td>
-              <td className="n">{fmt(r.grossProfit, "currency")}</td><td className="n">{fmt(r.margin, "percent")}</td><td className={`n ${r.change.sentiment}`}>{r.isNew ? "New" : r.change.absolute === null ? "N/A" : `${r.change.absolute >= 0 ? "+" : "-"}${money(Math.abs(r.change.absolute))}`}</td></tr>)}</tbody></table></div>
-        </>); }}</Async>
+        <Async s={detail}>{(v) => <VendorDetail v={v} />}</Async>
       </Drawer>}
     </>)}</Async>;
 }
@@ -265,6 +259,7 @@ function CorporateWorkflow() {
   }
   const d = w.data;
   return <>
+    {d.as_of && <div className="source-line">Current status from the Corporate Gifting app, as of {when(d.as_of)} (not tied to the date filter).</div>}
     <Section title="Sample box progress" sub="Each tracked request once, under its latest confirmed status. Separate from form signups.">
       {d.sample_progress.tracked === 0 ? <p>No sample requests tracked yet.</p>
         : <p>{SAMPLE_ORDER.filter(([k]) => d.sample_progress.by_status[k] > 0).map(([k, l]) => `${l} ${d.sample_progress.by_status[k]}`).join(" · ")} <span className="sub">({d.sample_progress.tracked} tracked)</span></p>}
@@ -272,7 +267,7 @@ function CorporateWorkflow() {
     <Section title="Follow-ups" sub="Overdue = open with an agreed due date that has passed.">
       <p><strong>{d.follow_ups.open}</strong> open · <strong>{d.follow_ups.overdue}</strong> overdue · <a href={`${CG_APP}/?tab=resources&view=followups`} target="_blank" rel="noreferrer">Open in Corporate Gifting</a></p>
     </Section>
-    {d.recent.length > 0 && <Section title="Recent decisions and blockers" sub="Last 30 days. Details are in the Corporate Gifting app.">
+    {d.recent.length > 0 && <Section title="Recent decisions and blockers" sub={`Last 30 days${d.as_of ? ` (${range({ start: new Date(Date.parse(d.as_of) - 29 * 86400000).toISOString().slice(0, 10), end: String(d.as_of).slice(0, 10) })})` : ""}. Details are in the Corporate Gifting app.`}>
       <ul>{d.recent.map((r: any, i: number) => <li key={i}><strong>{r.kind === "blocker" ? "Blocker" : "Decision"}:</strong> {r.title}{r.supplier ? ` (${r.supplier})` : ""} <span className="sub">{String(r.at).slice(0, 10)}{r.kind === "blocker" && r.status !== "open" ? " · resolved" : ""}</span></li>)}</ul>
       <p><a href={`${CG_APP}/?tab=resources&view=followups`} target="_blank" rel="noreferrer">Details in Corporate Gifting</a></p>
     </Section>}

@@ -37,9 +37,11 @@ export function vendorProfitFrom(range: DateRange, rows: VendorProfitRow[]) {
     else if (r.metric_key === "vendor_missing_cost_revenue") b.missing += r.value;
     else if (r.metric_key === "vendor_missing_cost_lines") b.lines += r.value;
   }
-  const coverage = gaps.length
-    ? { complete: false, note: `Gross Profit has no published vendor figures for ${gapsText(gaps)}, so profit is not shown for ${formatRange(range)}.` }
-    : { complete: true, note: "" };
+  // Say which days are in and which are not, so a partly published week isn't read as a gap in the wrong days.
+  const have = days.filter((d) => covered.has(d));
+  const coverage = !gaps.length ? { complete: true, note: "" }
+    : !have.length ? { complete: false, note: `Gross Profit hasn't published vendor figures for any day of ${formatRange(range)} yet, so profit isn't shown.` }
+    : { complete: false, note: `Gross Profit has published vendor figures for ${gapsText(have)} only; ${gapsText(gaps)} ${gaps.length === 1 ? "isn't" : "aren't"} published yet, so profit for ${formatRange(range)} isn't shown.` };
   function profitFor(vendorName: string): VendorProfit {
     if (!coverage.complete) return { grossProfit: missing(coverage.note), margin: missing(coverage.note), note: coverage.note, basis: null, missingCostRevenue: null };
     const b = by.get(vendorSlug(vendorName));
