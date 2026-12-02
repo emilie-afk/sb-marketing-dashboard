@@ -14,6 +14,7 @@ import { registerPlanning } from "./routes/planning";
 import { registerReview } from "./routes/review";
 import { registerGiftCatalog } from "./routes/giftCatalog";
 import { handleGiftFeed } from "./giftCatalog/feed";
+import { handleGiftImport } from "./giftCatalog/imports";
 import { handleReviewIntake } from "./review";
 import { isPlanningOwner } from "./planning";
 import { clientFromRequest, assertClientMay } from "./automation";
@@ -47,6 +48,8 @@ export function createApp() {
       if (path.startsWith("/review-intake/")) return await handleReviewIntake(req, path);
       // Gift classification feed for Plant Revenue Breakdown and Gross Profit: per-app feed secret only (no session).
       if (path.startsWith("/gift-classification/")) return await handleGiftFeed(req, path);
+      // Weekly classification run: imports catalog details and classifications with its own credential (no session).
+      if (path === "/gift-catalog/import" || path === "/gift-catalog/import/status") return await handleGiftImport(req, path);
       let m = /^\/submissions\/([A-Za-z0-9_.:-]{3,120})\/attachments$/.exec(path);
       if (m && req.method === "POST") return await submissionAttachment(req, m[1]);
 

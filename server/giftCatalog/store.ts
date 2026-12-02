@@ -1,6 +1,6 @@
 // Gift catalog storage: the catalog copy, field values, locks, audit history and classification versions.
 //
-// Versions: after each batch of automatic classifications, and after every correction, the effective classification
+// Versions: after each import of classifications or catalog details, and after every correction, the effective classification
 // of each affected variant (variant override, else product default) is compared with its last recorded one. If any
 // changed, a new version is added with the changed variants. Reports name the version they used; reading an older
 // version gives exactly what it said then. Nothing recalculates a saved report: that is always an explicit request.
@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { badRequest, notFound, HttpError } from "../http";
 import { FIELDS, LIST_FIELDS, VARIANT_FIELDS, validValue, type FieldKey } from "../../shared/giftVocabulary";
 import { decideProduct, effectiveFor, rowKey, type AiResult, type Existing, type FieldRow, type FieldState } from "./decide";
-import type { NormalizedProduct } from "./storefront";
+import type { NormalizedProduct } from "./catalog";
 
 /** Operational facts entered by hand only (never by the classifier): verified fulfilment details. */
 export const FULFILMENT_FIELDS = ["min_quantity", "processing_days", "personalization_lead_days", "shipping"] as const;
@@ -43,44 +43,66 @@ export async function saveCatalog(products: NormalizedProduct[], complete: boole
   for (const p of products) {
     seen.add(p.product_id);
     await tx(async (c) => {
-      const prev = await one<{ content_hash: string; removed_at: string | null; title: string }>("select content_hash, removed_at, title from gift_catalog_products where product_id = $1", [p.product_id], c);
-      const prevVariants = new Map((await query<any>("select variant_id, sku, title from gift_catalog_variants where product_id = $1", [p.product_id], c)).map((v) => [v.variant_id, v]));
-      if (prev && prev.title !== p.title) metaChanged.add(p.product_id);
-      for (const v of p.variants) {
-        const old = prevVariants.get(v.variant_id);
-        if (!old || old.sku !== v.sku || old.title !== v.title) {
-          metaChanged.add(p.product_id);
-          if (old?.sku) touchedSkus.add(old.sku);
-          if (v.sku) touchedSkus.add(v.sku);
-        }
-      }
-      await query(`insert into gift_catalog_products (product_id, handle, title, product_type, tags, body_text, collections, options, image_url, content_hash)
-                   values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-                   on conflict (product_id) do update set handle = excluded.handle, title = excluded.title, product_type = excluded.product_type,
-                     tags = excluded.tags, body_text = excluded.body_text, collections = excluded.collections, options = excluded.options,
-                     image_url = excluded.image_url, content_hash = excluded.content_hash, last_seen_at = now(), removed_at = null,
-                     updated_at = case when gift_catalog_products.content_hash = excluded.content_hash then gift_catalog_products.updated_at else now() end`,
-        [p.product_id, p.handle, p.title, p.product_type, p.tags, p.body_text, JSON.stringify(p.collections), JSON.stringify(p.options), p.image_url, p.content_hash], c);
-      for (const v of p.variants) {
-        await query(`insert into gift_catalog_variants (variant_id, product_id, title, sku, option_values, position) values ($1,$2,$3,$4,$5,$6)
-                     on conflict (variant_id) do update set product_id = excluded.product_id, title = excluded.title, sku = excluded.sku,
-                       option_values = excluded.option_values, position = excluded.position, last_seen_at = now(), removed_at = null`,
-          [v.variant_id, p.product_id, v.title, v.sku, v.option_values, p.variant_positions.get(v.variant_id) ?? 1], c);
-      }
-      await query(`update gift_catalog_variants set removed_at = coalesce(removed_at, now()) where product_id = $1 and not (variant_id = any($2::text[]))`,
-        [p.product_id, p.variants.map((v) => v.variant_id)], c);
-      if (!prev || prev.content_hash !== p.content_hash) changed.push(p.product_id);
+      await lockProducts(c, [p.product_id]);
+      const r = await saveProductIn(c, p);
+      if (r.contentChanged) changed.push(p.product_id);
+      if (r.metaChanged) metaChanged.add(p.product_id);
+      for (const k of r.touchedSkus) touchedSkus.add(k);
     });
   }
-  // A SKU change or a new variant can make another product's SKU shared (or unique again): those products' matching
-  // details change too.
-  if (touchedSkus.size) for (const r of await query<{ product_id: string }>("select distinct product_id from gift_catalog_variants where sku = any($1::text[])", [[...touchedSkus]])) metaChanged.add(r.product_id);
+  for (const x of await productsSharingSkus([...touchedSkus])) metaChanged.add(x);
   let removed = 0;
   if (complete) {
     const r = await query<{ product_id: string }>(`update gift_catalog_products set removed_at = now() where removed_at is null and not (product_id = any($1::text[])) returning product_id`, [[...seen]]);
     removed = r.length;
   }
   return { changed, removed, metaChanged: [...metaChanged] };
+}
+
+/** A SKU change or a new variant can make another product's SKU shared (or unique again): their matching details change too. */
+export async function productsSharingSkus(skus: string[]) {
+  if (!skus.length) return [];
+  return (await query<{ product_id: string }>("select distinct product_id from gift_catalog_variants where sku = any($1::text[])", [skus])).map((r) => r.product_id);
+}
+
+/**
+ * Saves one product's catalog details inside the caller's transaction (product lock already held, or a new product).
+ * Any change to what is classified or matched bumps the product's revision, so answers prepared before it are refused.
+ */
+export async function saveProductIn(c: pg.PoolClient, p: NormalizedProduct) {
+  const touchedSkus = new Set<string>();
+  let metaChanged = false;
+  const prev = await one<{ content_hash: string; title: string }>("select content_hash, title from gift_catalog_products where product_id = $1", [p.product_id], c);
+  const prevVariants = new Map((await query<any>("select variant_id, sku, title, removed_at from gift_catalog_variants where product_id = $1", [p.product_id], c)).map((v) => [v.variant_id, v]));
+  if (prev && prev.title !== p.title) metaChanged = true;
+  for (const v of p.variants) {
+    const old = prevVariants.get(v.variant_id);
+    if (!old || old.removed_at || old.sku !== v.sku || old.title !== v.title) {
+      metaChanged = true;
+      if (old?.sku) touchedSkus.add(old.sku);
+      if (v.sku) touchedSkus.add(v.sku);
+    }
+  }
+  const current = new Set(p.variants.map((v) => v.variant_id));
+  for (const [id, old] of prevVariants) if (!old.removed_at && !current.has(id)) metaChanged = true;
+  const contentChanged = !prev || prev.content_hash !== p.content_hash;
+  await query(`insert into gift_catalog_products (product_id, handle, title, product_type, tags, body_text, collections, options, image_url, content_hash)
+               values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+               on conflict (product_id) do update set handle = excluded.handle, title = excluded.title, product_type = excluded.product_type,
+                 tags = excluded.tags, body_text = excluded.body_text, collections = excluded.collections, options = excluded.options,
+                 image_url = excluded.image_url, content_hash = excluded.content_hash, last_seen_at = now(), removed_at = null,
+                 updated_at = case when gift_catalog_products.content_hash = excluded.content_hash then gift_catalog_products.updated_at else now() end`,
+    [p.product_id, p.handle, p.title, p.product_type, p.tags, p.body_text, JSON.stringify(p.collections), JSON.stringify(p.options), p.image_url, p.content_hash], c);
+  for (const v of p.variants) {
+    await query(`insert into gift_catalog_variants (variant_id, product_id, title, sku, option_values, position) values ($1,$2,$3,$4,$5,$6)
+                 on conflict (variant_id) do update set product_id = excluded.product_id, title = excluded.title, sku = excluded.sku,
+                   option_values = excluded.option_values, position = excluded.position, last_seen_at = now(), removed_at = null`,
+      [v.variant_id, p.product_id, v.title, v.sku, v.option_values, p.variant_positions.get(v.variant_id) ?? 1], c);
+  }
+  await query(`update gift_catalog_variants set removed_at = coalesce(removed_at, now()) where product_id = $1 and not (variant_id = any($2::text[]))`,
+    [p.product_id, p.variants.map((v) => v.variant_id)], c);
+  if (prev && (contentChanged || metaChanged)) await query("update gift_catalog_products set revision = revision + 1 where product_id = $1", [p.product_id], c);
+  return { contentChanged, metaChanged: metaChanged || !prev, touchedSkus: [...touchedSkus] };
 }
 
 export async function loadProduct(productId: string, db?: pg.PoolClient) {
@@ -90,7 +112,7 @@ export async function loadProduct(productId: string, db?: pg.PoolClient) {
   return { ...p, variants: variants.filter((v) => !v.removed_at).map((v) => ({ variant_id: v.variant_id, title: v.title, sku: v.sku, option_values: v.option_values })), all_variants: variants };
 }
 
-/** Products to classify now: new or changed content since their last successful run, or an explicit re-run. */
+/** Products waiting for classification: never classified, content changed since, or a re-run requested by the editor. */
 export async function pendingProducts(limit: number) {
   return query<{ product_id: string }>(
     `select p.product_id from gift_catalog_products p
@@ -140,6 +162,17 @@ export async function applyAutomatic(productId: string, contentHash: string, ai:
     if (!p) throw notFound("Product");
     if (p.content_hash !== contentHash) throw new StaleAnswerError("The product changed while it was being classified; it will be classified again.");
     if (askedAt && p.rerun_requested_at && new Date(p.rerun_requested_at) > askedAt) throw new StaleAnswerError("A re-run was requested while the product was being classified.");
+    return applyAnswerIn(c, p, ai, classifierVersion, threshold);
+  });
+}
+
+/**
+ * Applies one answer inside the caller's transaction (product lock held, details current). Locked fields are untouched;
+ * earlier automatic values not produced now are removed. Records the run with the variants it covered and bumps the
+ * product's revision, so an older answer arriving later is refused.
+ */
+export async function applyAnswerIn(c: pg.PoolClient, p: any, ai: AiResult, classifierVersion: string, threshold: number | undefined) {
+    const productId: string = p.product_id;
     const existing = await existingFor(productId, c);
     const occasionIds = new Set((await occasionList(c)).map((o) => o.id));
     const rows = decideProduct(p, ai, existing, { threshold, occasionIds });
@@ -165,14 +198,12 @@ export async function applyAutomatic(productId: string, contentHash: string, ai:
       await query("delete from gift_class_fields where target_type = $1 and target_id = $2 and field = $3", [t, id, field], c);
       changes++;
     }
-    await query("insert into gift_class_runs (product_id, content_hash, classifier_version, outcome) values ($1,$2,$3,'classified')", [productId, contentHash, classifierVersion], c);
+    await query("insert into gift_class_runs (product_id, content_hash, classifier_version, outcome, variant_ids) values ($1,$2,$3,'classified',$4)",
+      [productId, p.content_hash, classifierVersion, p.variants.map((v: any) => v.variant_id)], c);
+    await query("update gift_catalog_products set revision = revision + 1 where product_id = $1", [productId], c);
     return { changes, needsReview: rows.filter((r) => r.status === "needs_review").length };
-  });
 }
 
-export async function recordFailedRun(productId: string, contentHash: string, classifierVersion: string, error: string) {
-  await query("insert into gift_class_runs (product_id, content_hash, classifier_version, outcome, error) values ($1,$2,$3,'failed',$4)", [productId, contentHash, classifierVersion, error.slice(0, 300)]);
-}
 
 async function upsertField(c: pg.PoolClient, productId: string, r: FieldRow, classifierVersion: string | null, actor: string) {
   await query(`insert into gift_class_fields (target_type, target_id, product_id, field, value, status, locked, evidence, reason, confidence, classifier_version, updated_by)
@@ -317,16 +348,16 @@ export async function setLock(t: "product" | "variant", id: string, field: strin
     await query(`insert into gift_class_audit (actor, action, product_id, variant_id, field, old_value, new_value, old_status, new_status)
                  values ($1,$2,$3,$4,$5,$6,$6,$7,'manual')`, [actor, lock ? "lock" : "unlock", row.product_id, t === "variant" ? id : null, field, JSON.stringify(row.value), row.status], c);
     // Unlocking asks for a fresh automatic run of that product (its other fields are unaffected).
-    if (!lock) await query("update gift_catalog_products set rerun_requested_at = now() where product_id = $1", [row.product_id], c);
+    if (!lock) await query("update gift_catalog_products set rerun_requested_at = now(), revision = revision + 1 where product_id = $1", [row.product_id], c);
     return { changed: true, product_id: row.product_id };
   });
 }
 
-/** Explicit re-run (e.g. after a configuration change). Locked values stay. */
+/** Asks the next weekly run to classify these products again. Locked values stay. */
 export async function requestRerun(productIds: string[] | "all", actor: string) {
   const rows = productIds === "all"
-    ? await query<{ product_id: string }>("update gift_catalog_products set rerun_requested_at = now() where removed_at is null returning product_id")
-    : await query<{ product_id: string }>("update gift_catalog_products set rerun_requested_at = now() where product_id = any($1::text[]) and removed_at is null returning product_id", [productIds]);
+    ? await query<{ product_id: string }>("update gift_catalog_products set rerun_requested_at = now(), revision = revision + 1 where removed_at is null returning product_id")
+    : await query<{ product_id: string }>("update gift_catalog_products set rerun_requested_at = now(), revision = revision + 1 where product_id = any($1::text[]) and removed_at is null returning product_id", [productIds]);
   await query(`insert into gift_class_audit (actor, action, product_id, note) select $1, 'rerun', unnest($2::text[]), 'Re-run requested'`, [actor, rows.map((r) => r.product_id)]);
   return { requested: rows.length };
 }

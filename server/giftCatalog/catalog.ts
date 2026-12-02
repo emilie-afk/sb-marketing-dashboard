@@ -1,5 +1,6 @@
-// Reads the store's public catalog (products.json and collections.json; no store credentials) and normalizes it.
-//   GIFT_CATALOG_STORE_URL   the storefront origin (https). Kept in runtime configuration, not in the repository.
+// Normalizes catalog details sent by the weekly classification run (the store's own product JSON plus the product's
+// collections). The dashboard never reads the store itself.
+//   GIFT_CATALOG_STORE_URL   optional storefront origin (https), used only to link each product to its store page.
 // Identity is the store's numeric product and variant ids, never titles or SKUs.
 import { createHash } from "node:crypto";
 import type { CatalogProduct } from "./decide";
@@ -44,43 +45,3 @@ export function normalizeProduct(p: RawProduct, collections: { id: string; handl
   return { ...base, image_url: p.images?.[0]?.src ?? null, content_hash,
     variant_positions: new Map((p.variants ?? []).map((v, i) => [String(v.id), v.position ?? i + 1])) };
 }
-
-type Fetcher = (url: string) => Promise<any>;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-/** One request at a time, paced, honouring the store's rate limit (HTTP 429 and Retry-After). */
-const defaultFetcher: Fetcher = async (url) => {
-  for (let attempt = 0; ; attempt++) {
-    await sleep(attempt ? Math.min(30_000, 2000 * attempt) : 500);
-    const r = await fetch(url, { headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(20_000) });
-    if (r.status === 429 && attempt < 5) { await r.body?.cancel().catch(() => {}); await sleep(Math.min(30, Number(r.headers.get("retry-after")) || 5) * 1000); continue; }
-    if (!r.ok) { await r.body?.cancel().catch(() => {}); throw new Error(`Store catalog returned HTTP ${r.status}.`); }
-    return r.json();
-  }
-};
-let fetcher: Fetcher = defaultFetcher;
-export function _setStorefrontFetcherForTests(f: Fetcher | null) { fetcher = f ?? defaultFetcher; }
-
-async function pages<T>(base: string, key: string, maxPages: number, deadline: number): Promise<{ items: T[]; complete: boolean }> {
-  const items: T[] = [];
-  for (let page = 1; page <= maxPages; page++) {
-    if (Date.now() > deadline) return { items, complete: false };
-    const body = await fetcher(`${base}${base.includes("?") ? "&" : "?"}limit=250&page=${page}`);
-    const got = Array.isArray(body?.[key]) ? body[key] : [];
-    items.push(...got);
-    if (got.length < 250) return { items, complete: true };
-  }
-  return { items, complete: false };
-}
-
-function origin() {
-  const o = storeOrigin();
-  if (!o) throw new Error("GIFT_CATALOG_STORE_URL is not set to an https store address.");
-  return o;
-}
-/** Every product (with variants and options). Complete = all pages read. */
-export const readProducts = (deadline: number) => pages<RawProduct>(`${origin()}/products.json`, "products", 60, deadline);
-/** Every collection (id, handle, title). */
-export const readCollections = (deadline: number) => pages<{ id: number; handle: string; title: string }>(`${origin()}/collections.json`, "collections", 20, deadline);
-/** The product ids in one collection. */
-export const readCollectionMembers = (handle: string, deadline: number) =>
-  pages<{ id: number }>(`${origin()}/collections/${encodeURIComponent(handle)}/products.json`, "products", 40, deadline);

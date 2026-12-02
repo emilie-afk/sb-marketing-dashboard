@@ -1,5 +1,6 @@
-// Gift Catalog (Marketing Planning → Gift Catalog). Products are classified automatically; this page shows what was
-// applied, why (quoted evidence), what needs review, and lets the catalog editor correct, lock, unlock and bulk edit.
+// Gift Catalog (Marketing Planning → Gift Catalog). Products are classified by a weekly run outside the dashboard and
+// imported; this page only reads the database. It shows what was applied, why (quoted evidence), what needs review,
+// and lets the catalog editor correct, lock, unlock, bulk edit and ask the next weekly run to classify products again.
 // The server decides who may edit (catalog editor email only); everyone else sees the same page read-only.
 import { useState } from "react";
 import { api, useApi, Async, useHashQuery, when, Drawer } from "../lib";
@@ -32,7 +33,7 @@ export function GiftCatalog() {
         <input type="search" placeholder="Search title or product id" defaultValue={q.get("q") ?? ""} aria-label="Search products"
           onKeyDown={(e) => { if (e.key === "Enter") setQ({ q: (e.target as HTMLInputElement).value || null, page: null }); }} />
         <Select label="Queue" value={q.get("queue")} onChange={(x) => setQ({ queue: x, page: null })}
-          options={[["needs_review", `Needs review · ${d.counts.needs_review}`], ["conflict", `Conflicts · ${d.counts.conflict}`], ["unclassified", "Unclassified revenue"], ["pending", `Not yet classified · ${d.counts.pending}`], ["locked", "Corrected and locked"]]} />
+          options={[["needs_review", `Needs review · ${d.counts.needs_review}`], ["conflict", `Conflicts · ${d.counts.conflict}`], ["unclassified", "Unclassified revenue"], ["pending", `Waiting for the weekly run · ${d.counts.pending}`], ["locked", "Corrected and locked"]]} />
         <Select label="Revenue group" value={q.get("revenue_group")} onChange={(x) => setQ({ revenue_group: x, page: null })} options={Object.entries(v.revenue_group)} />
         <Select label="Format" value={q.get("format")} onChange={(x) => setQ({ format: x, page: null })} options={Object.entries(v.product_format)} />
         <Select label="Occasion" value={q.get("occasion")} onChange={(x) => setQ({ occasion: x, page: null })} options={v.occasions.map((o: any) => [o.id, o.name])} />
@@ -41,9 +42,8 @@ export function GiftCatalog() {
         <Select label="Plant included" value={q.get("plant")} onChange={(x) => setQ({ plant: x, page: null })} options={Object.entries(v.plant_included)} />
       </div>
       <p className="sub">
-        {d.counts.products} products · classification version {d.version} · vocabulary v{d.vocabVersion} · classifier {d.classifier.configVersion ?? "not configured"}
-        {!d.classifier.keyConfigured && " (no classifier key)"} · last refresh {when(d.lastRefresh?.finished_at ?? d.lastRefresh?.started_at)}
-        {d.lastRefresh?.outcome && d.lastRefresh.outcome !== "succeeded" && <span className="warn"> · {d.lastRefresh.outcome}: {d.lastRefresh.error}</span>}
+        {d.counts.products} products · classification version {d.version} · vocabulary v{d.vocabVersion} · last weekly import{" "}
+        {d.lastImport ? <>{when(d.lastImport.received_at)} ({d.lastImport.run}: {d.lastImport.classified} classified{d.lastImport.rejected ? <span className="warn">, {d.lastImport.rejected} rejected</span> : null})</> : "none yet"}
       </p>
       <p className="sub">Classified gift products are a product range, not the buyer's purpose. Unclassified revenue is never guessed and stays visible in reports. Reports keep the version they were run on; recalculating is a separate, explicit step.</p>
       {d.canEdit && <EditorBar d={d} sel={sel} clear={() => setSel(new Set())} names={names} onDone={(m) => { setMsg(m); s.reload(); }} />}
@@ -62,7 +62,7 @@ export function GiftCatalog() {
             <td>{cell("product_format")}</td>
             <td>{rg && (rg.status === "auto" || rg.status === "manual") ? cell("revenue_group") : <span className="muted">Unclassified</span>}</td>
             <td>{cell("occasions")}</td><td>{cell("recipients")}</td><td>{cell("personalization")}</td>
-            <td>{!p.classified_at ? <span className="muted">Not yet classified</span> : p.review_count ? <span className="warn">{p.review_count} to review</span> : <span className="ok">Applied</span>}</td>
+            <td>{!p.classified_at ? <span className="muted">Waiting for weekly run</span> : p.review_count ? <span className="warn">{p.review_count} to review</span> : <span className="ok">Applied</span>}</td>
           </tr>;
         })}{!d.items.length && <tr><td colSpan={8} className="state">No products match.</td></tr>}</tbody>
       </table></div>
@@ -112,8 +112,7 @@ function EditorBar({ d, sel, clear, names, onDone }: { d: any; sel: Set<string>;
         <option value="set">Replace with</option><option value="add">Add</option><option value="remove">Remove</option></select></label>}
       <ValueInput field={field} value={value} onChange={(x) => { setValue(x); setPreview(null); }} vocab={d.vocabulary} />
       <button className="btn small" disabled={!sel.size} onClick={() => run(async () => setPreview(await api("/gift-catalog/bulk/preview", { method: "POST", json: body })))}>Preview</button>
-      <button className="btn small" disabled={!sel.size} onClick={() => run(async () => { const r = await api("/gift-catalog/rerun", { method: "POST", json: { product_ids: [...sel] } }); onDone(`Re-run requested for ${r.requested} product(s). Locked fields stay.`); clear(); })}>Re-run classifier</button>
-      <button className="btn small" onClick={() => run(async () => { const r = await api("/gift-catalog/refresh", { method: "POST" }); onDone(r.outcome === "queued" ? "Refresh started." : r.outcome === "already_running" ? "A refresh is already running." : r.error); })}>Refresh now</button>
+      <button className="btn small" disabled={!sel.size} onClick={() => run(async () => { const r = await api("/gift-catalog/rerun", { method: "POST", json: { product_ids: [...sel] } }); onDone(`${r.requested} product(s) will be classified again in the next weekly run. Locked fields stay.`); clear(); })}>Classify again next week</button>
     </div>
     {err && <div className="state error" role="alert">{err}</div>}
     {preview && <div>
@@ -180,7 +179,7 @@ function ProductDrawer({ id, names, vocab, onClose }: { id: string; names: Map<s
       <ul className="gc-audit">{d.audit.map((a: any, i: number) => <li key={i}><span className="sub">{when(a.at)} · {a.actor} · {a.action}</span>{" "}
         {a.field && <>{FIELD_LABELS[a.field as FieldKey] ?? a.field}{a.variant_id ? ` (variant ${a.variant_id})` : ""}: {show(a.field, a.old_value, names)} → {show(a.field, a.new_value, names)}</>}
         {a.note && <span className="sub"> — {a.note}</span>}</li>)}</ul>
-      <p className="sub">Classifier runs: {d.runs.map((r: any) => `${when(r.ran_at)} ${r.outcome} (${r.classifier_version})`).join("; ") || "none yet"}</p>
+      <p className="sub">Weekly imports: {d.runs.map((r: any) => `${when(r.ran_at)} ${r.outcome} (${r.classifier_version})${r.error ? `: ${r.error}` : ""}`).join("; ") || "none yet"}</p>
     </div>;
   }}</Async></Drawer>;
 }

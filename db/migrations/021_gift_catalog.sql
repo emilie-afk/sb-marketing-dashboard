@@ -1,9 +1,10 @@
 -- Gift catalog classification (shared by the Marketing Dashboard, Plant Revenue Breakdown and Gross Profit).
--- The catalog copy is refreshed from the store's public catalog; classifications are applied automatically by the
--- classifier and corrected by the catalog editor. Real classifications, the classifier prompt and business rules
--- live only in these tables, never in the repository. Rollback: db/rollback/021_gift_catalog.down.sql
+-- Classification runs outside the dashboard: a weekly run classifies new products and imports catalog details and
+-- answers (server/giftCatalog/imports.ts); the catalog editor corrects them here. Real classifications live only in
+-- these tables, never in the repository; the prompt and rules stay with the weekly run. Rollback:
+-- db/rollback/021_gift_catalog.down.sql
 
--- Products and variants as last read from the store (stable store ids are the identity).
+-- Products and variants as last imported (stable store ids are the identity).
 create table gift_catalog_products (
   product_id text primary key check (product_id ~ '^[0-9]{1,20}$'),
   handle text not null,
@@ -14,11 +15,13 @@ create table gift_catalog_products (
   collections jsonb not null default '[]',       -- [{id, handle, title}]
   options jsonb not null default '[]',           -- [{name, values[]}]
   image_url text,
-  content_hash text not null,                    -- title, description, collections and options: a change reclassifies
+  content_hash text not null,                    -- title, description, tags, collections, options and variants
   first_seen_at timestamptz not null default now(),
   last_seen_at timestamptz not null default now(),
-  removed_at timestamptz,                        -- no longer in the store's catalog (kept for history)
-  rerun_requested_at timestamptz,                -- explicit re-run (e.g. after a configuration change)
+  removed_at timestamptz,                        -- reserved: no longer in the store's catalog (kept for history)
+  rerun_requested_at timestamptz,                -- the editor asked the next weekly run to classify it again
+  revision bigint not null default 1,            -- bumped by every detail change, applied answer and re-run request; imports
+                                                 -- must quote the revision they were prepared against
   updated_at timestamptz not null default now()
 );
 create index gift_catalog_products_title on gift_catalog_products (lower(title));
@@ -36,17 +39,6 @@ create table gift_catalog_variants (
 create index gift_catalog_variants_product on gift_catalog_variants (product_id);
 create index gift_catalog_variants_sku on gift_catalog_variants (sku) where sku is not null;
 
--- Collection membership, read a few collections per run (oldest first) so a slow or rate-limited store never
--- blocks the refresh. Classification waits until every collection has been read once.
-create table gift_catalog_collections (
-  collection_id text primary key check (collection_id ~ '^[0-9]{1,20}$'),
-  handle text not null,
-  title text not null,
-  product_ids text[] not null default '{}',
-  read_at timestamptz,                           -- null = membership not read yet
-  removed_at timestamptz
-);
-
 -- Current value of each classified field. Product rows hold defaults; variant rows hold overrides only.
 -- status: auto (applied by the classifier), needs_review, manual (corrected by the editor), unspecified.
 -- A manual value is locked against automatic replacement until the editor unlocks it.
@@ -62,7 +54,7 @@ create table gift_class_fields (
   evidence jsonb not null default '[]',           -- [{source, text}]: quotes from the product's own details
   reason text,
   confidence numeric(4,3),
-  classifier_version text,                        -- model/rule version that produced an automatic value
+  classifier_version text,                        -- the weekly run (and its rules version) that produced an automatic value
   updated_at timestamptz not null default now(),
   updated_by text not null,
   primary key (target_type, target_id, field),
@@ -71,13 +63,15 @@ create table gift_class_fields (
 create index gift_class_fields_product on gift_class_fields (product_id);
 create index gift_class_fields_review on gift_class_fields (status) where status = 'needs_review';
 
--- One row per classifier attempt on a product: decides what still needs (re)classifying.
+-- One row per imported answer for a product (classified, or rejected with the reason): decides what still needs
+-- classifying.
 create table gift_class_runs (
   id bigserial primary key,
   product_id text not null references gift_catalog_products(product_id) on delete cascade,
   content_hash text not null,
   classifier_version text not null,
-  outcome text not null check (outcome in ('classified', 'failed')),
+  outcome text not null check (outcome in ('classified', 'rejected')),
+  variant_ids text[],                             -- the variants a classified answer covered (later variants still need one)
   error text,
   ran_at timestamptz not null default now()
 );
@@ -120,38 +114,14 @@ create table gift_class_audit (
 );
 create index gift_class_audit_product on gift_class_audit (product_id, at desc);
 
--- Private classifier configuration (prompt, business rules, model). Never sent to the browser; only its version
--- (a hash) is shown. Exactly one active row.
-create table gift_classifier_config (
+-- One row per import request from the weekly run.
+create table gift_catalog_imports (
   id bigserial primary key,
-  version text not null unique,
-  prompt text not null check (length(prompt) between 20 and 60000),
-  rules jsonb not null default '{}',
-  model text not null check (length(model) between 1 and 120),
-  active boolean not null default false,
-  created_at timestamptz not null default now(),
-  created_by text not null
+  received_at timestamptz not null default now(),
+  run text not null,                              -- the run's label (date and its own rules version)
+  items int not null,
+  classified int not null,
+  details_saved int not null,
+  rejected int not null,
+  version int                                     -- classification version created by this import, if any
 );
-create unique index gift_classifier_config_one_active on gift_classifier_config (active) where active;
-
-create table gift_catalog_refreshes (
-  id bigserial primary key,
-  started_at timestamptz not null default now(),
-  finished_at timestamptz,
-  outcome text check (outcome in ('succeeded', 'partial', 'failed')),
-  products_seen int,
-  products_changed int,
-  products_removed int,
-  collections_read int,
-  classified int,
-  classify_failed int,
-  pending int,
-  error text
-);
-
-alter table sync_jobs drop constraint sync_jobs_kind_check;
-alter table sync_jobs add constraint sync_jobs_kind_check check (kind in ('sheet', 'plant_breakdown', 'gross_profit', 'corporate_gifting', 'task_tracker', 'gift_catalog'));
-
-insert into source_connections (id, label, business_id, kind, status, blocked_reason, config) values
-  ('pull.gift_catalog', 'Gift catalog', 'sb', 'pull', 'not_configured', null, '{"seeded":"true"}')
-on conflict (id) do nothing;

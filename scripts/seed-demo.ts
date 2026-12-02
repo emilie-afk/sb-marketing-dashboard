@@ -123,7 +123,7 @@ export async function seedDemo(log = console.log) {
 
   // ---- gift catalog: invented products, classified through the same decision engine (no store, no AI call)
   const { saveCatalog, applyAutomatic, commitVersion, correct } = await import("../server/giftCatalog/store");
-  const { normalizeProduct } = await import("../server/giftCatalog/storefront");
+  const { normalizeProduct } = await import("../server/giftCatalog/catalog");
   const ev = (value: unknown, e: string[], confidence = 0.95) => ({ value, evidence: e, confidence });
   const demo: [number, string, string, string[], any][] = [
     [910001, "Demo Personalized Planter for Corporate Favor", "<p>Add a name to each demo planter. Ideal corporate favor for teams.</p>", ["With Demo Succulent", "Planter Only"],
@@ -148,5 +148,6 @@ export async function seedDemo(log = console.log) {
   }
   await commitVersion(demo.map(([id]) => String(id)), "classifier", "Automatic classification (demo)");
   await correct([{ target_type: "product", target_id: "910006", field: "revenue_group", value: "standard_gift", note: "Demo correction" }], "demo-seed", "correct");
+  await query("insert into gift_catalog_imports (run, items, classified, details_saved, rejected, version) values ('weekly-demo', 6, 6, 0, 0, 1)");
   log("demo: gift catalog");
 }

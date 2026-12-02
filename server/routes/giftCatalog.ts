@@ -1,14 +1,14 @@
-// Gift Catalog (Marketing Planning): search and review the automatic gift classification, correct and lock fields,
-// bulk edit with a preview, explicit re-runs, refresh, versions and the private classifier configuration.
+// Gift Catalog (Marketing Planning): search and review the gift classification imported by the weekly run, correct and
+// lock fields, bulk edit with a preview, ask for a re-run (next weekly run) and read versions. Read-only data source:
+// nothing here calls an AI model or reads the store.
 // Reading: every team member. Changing anything: only the catalog editor email(s); dashboard roles grant nothing.
 import type { Router } from "../router";
 import { query, one } from "../db";
 import { badRequest, notFound, readJson } from "../http";
 import { FIELDS, REVENUE_GROUPS, PRODUCT_FORMATS, VOCAB_VERSION, vocabularyExport } from "../../shared/giftVocabulary";
-import { assertCatalogEditor, isCatalogEditor, activeConfig, uploadConfig, classifierKeyConfigured } from "../giftCatalog/config";
+import { assertCatalogEditor, isCatalogEditor } from "../giftCatalog/config";
 import { correct, setLock, bulkPlan, bulkApply, requestRerun, currentVersion, occasionList, effectiveOfProduct, pendingCount, ALL_EDITABLE, FULFILMENT_FIELDS, type Correction } from "../giftCatalog/store";
-import { storeOrigin } from "../giftCatalog/storefront";
-import { enqueuePull } from "../syncJobs";
+import { storeOrigin } from "../giftCatalog/catalog";
 
 const PAGE = 50;
 const isId = (s: unknown) => typeof s === "string" && /^[0-9]{1,20}$/.test(s);
@@ -59,13 +59,11 @@ export function registerGiftCatalog(r: Router) {
         (select count(*)::int from gift_catalog_products where removed_at is null) products,
         (select count(distinct product_id)::int from gift_class_fields where status = 'needs_review') needs_review,
         (select count(distinct product_id)::int from gift_class_fields where status = 'needs_review' and reason like 'Conflict:%') conflict`);
-    const refresh = await one<any>("select started_at, finished_at, outcome, products_seen, classified, classify_failed, pending, error from gift_catalog_refreshes order by started_at desc limit 1");
-    const cfg = await activeConfig();
+    const lastImport = await one<any>("select received_at, run, items, classified, details_saved, rejected from gift_catalog_imports order by received_at desc limit 1");
     return {
       items: rows.map((x) => ({ ...x, link: productLink(x.handle) })), total, page, pageSize: PAGE,
       counts: { ...counts, pending: await pendingCount() },
-      lastRefresh: refresh, version: await currentVersion(), vocabVersion: VOCAB_VERSION,
-      classifier: { configVersion: cfg?.version ?? null, keyConfigured: classifierKeyConfigured() },
+      lastImport, version: await currentVersion(), vocabVersion: VOCAB_VERSION,
       vocabulary: { ...vocabularyExport(), occasions: await occasionList() },
       canEdit: isCatalogEditor(session),
     };
@@ -119,17 +117,6 @@ export function registerGiftCatalog(r: Router) {
     const ids = Array.isArray(b?.product_ids) ? b.product_ids.filter(isId).slice(0, 500) : [];
     if (!ids.length) throw badRequest("Choose products, or all.");
     return requestRerun(ids, session.email);
-  }, "viewer");
-
-  r.post("/gift-catalog/refresh", async ({ session }) => {
-    assertCatalogEditor(session);
-    return enqueuePull("gift_catalog", "manual", session.email);
-  }, "viewer");
-
-  // Private configuration: write-only. The response (and every read) shows the version only.
-  r.post("/gift-catalog/classifier-config", async ({ req, session }) => {
-    assertCatalogEditor(session);
-    return uploadConfig(await readJson(req, 300_000), session.email);
   }, "viewer");
 
   r.get("/gift-catalog/versions", async () => ({

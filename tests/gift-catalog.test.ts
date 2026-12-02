@@ -2,11 +2,9 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import { freshDb, call, q, closePool } from "./helpers";
 import { decideProduct, variantFacts, verifyEvidence, effectiveFor, type CatalogProduct, type AiResult } from "../server/giftCatalog/decide";
-import { normalizeProduct, _setStorefrontFetcherForTests } from "../server/giftCatalog/storefront";
-import { classifierPayload, _setClassifierTransportForTests } from "../server/giftCatalog/classifier";
-import { saveCatalog, applyAutomatic, commitVersion, correct, setLock, pendingProducts, loadProduct, StaleAnswerError, _setBulkApplyHookForTests } from "../server/giftCatalog/store";
+import { normalizeProduct } from "../server/giftCatalog/catalog";
+import { applyAutomatic, commitVersion, correct, setLock, pendingProducts, loadProduct, StaleAnswerError, _setBulkApplyHookForTests } from "../server/giftCatalog/store";
 import { getPool } from "../server/db";
-import { runGiftCatalog } from "../server/giftCatalog/job";
 
 const OCC = new Set(["yr-housewarming", "spring-weddings", "yr-weddings", "national-nurses-week", "christmas", "teacher-appreciation-week"]);
 const prod = (id: string, title: string, extra: Partial<CatalogProduct> = {}): CatalogProduct => ({
@@ -135,34 +133,37 @@ describe("decision engine (pure)", () => {
     expect(verifyEvidence(p, ["office", "for your boss"]).map((e) => e.text)).toEqual(["office"]);
   });
 
-  it("sends only catalog fields to the classifier", () => {
+  it("normalizes catalog details without markup and keeps only catalog fields", () => {
     const n = normalizeProduct({ id: 9001, handle: "x", title: "Mini Pot", body_html: "<p>Cute <b>pot</b></p><script>bad()</script>", tags: "gift, mini",
-      variants: [{ id: 90011, title: "Default", sku: "SECRET-SKU", option1: "Default", price: "19.00", vendor: "Some Supplier" } as any],
+      variants: [{ id: 90011, title: "Default", sku: "DEMO-SKU", option1: "Default", price: "19.00", vendor: "Some Vendor" } as any],
       options: [{ name: "Title", values: ["Default"] }] } as any, [{ id: "1", handle: "c", title: "Gifts" }]);
-    const payload = JSON.stringify(classifierPayload(n));
-    expect(payload).not.toMatch(/SECRET-SKU|19\.00|Supplier|price|vendor|sku/i);
-    expect(payload).toContain("Cute pot");
-    expect(payload).not.toContain("bad()");
-    expect(JSON.stringify(classifierPayload(n, 6000, new Set(["1"])))).not.toContain("Gifts");
+    expect(n.body_text).toBe("Cute pot");
+    expect(JSON.stringify({ ...n, variant_positions: null })).not.toMatch(/19\.00|Some Vendor|price|vendor/);
+    expect(n.variants[0]).toEqual({ variant_id: "90011", title: "Default", sku: "DEMO-SKU", option_values: ["Default"] });
   });
 });
 
-// ------------------------------------------------------------------ storage, versions, feed and permissions
+// ------------------------------------------------------------------ storage, imports, versions, feed and permissions
 const EDITOR = "editor@example.test";
 const FEED = "plant_breakdown:pb-feed-secret-0123456789abcdef0123456789";
+const IMPORT = "weekly-import-secret-0123456789abcdef0123";
 const raw = (id: number, title: string, variants: { id: number; title: string; sku?: string; o?: string }[], body = "") =>
   ({ id, handle: `p-${id}`, title, body_html: body, tags: [], options: [{ name: "Style", values: variants.map((v) => v.o ?? v.title) }],
      variants: variants.map((v, i) => ({ id: v.id, title: v.title, sku: v.sku ?? null, option1: v.o ?? v.title, position: i + 1 })) });
 const feed = (path: string, secret = FEED.split(":")[1]) => call(null, "GET", path, undefined, { authorization: `Bearer ${secret}` });
+const auth = { authorization: `Bearer ${IMPORT}` };
+const postImport = (items: unknown[], run = "weekly-test") => call(null, "POST", "/gift-catalog/import", { run, items }, auth);
+const GIFTS = [{ id: 77, handle: "gifts", title: "Gifts" }];
+const colsFor = (id: number) => (id === 5001 || id === 5002 ? GIFTS : []);
 
-describe("gift catalog storage and API", () => {
+describe("gift catalog storage, weekly import and API", () => {
   beforeAll(async () => { await freshDb(); });
-  afterAll(async () => { _setStorefrontFetcherForTests(null); _setClassifierTransportForTests(null); await closePool(); });
+  afterAll(async () => { await closePool(); });
   beforeEach(() => {
     process.env.GIFT_CATALOG_EDITORS = EDITOR;
     process.env.GIFT_FEED_SECRETS = FEED;
+    process.env.GIFT_IMPORT_SECRET = IMPORT;
     process.env.GIFT_CATALOG_STORE_URL = "https://store.example.test";
-    process.env.GIFT_CLASSIFIER_API_KEY = "test-key-not-real-0123456789";
   });
 
   const catalog = [
@@ -170,49 +171,56 @@ describe("gift catalog storage and API", () => {
     raw(5002, "Housewarming Watering Can", [{ id: 50021, title: "Default Title", sku: "WC-1" }]),
     raw(5003, "Ceramic Pot", [{ id: 50031, title: "Default Title", sku: "CP-1" }]),
   ];
-  const aiFor = (title: string): any => title.includes("Nurse")
+  let aiFor = (title: string): any => title.includes("Nurse")
     ? { product: { product_format: f("planter", ["Planter"]), personalization: f("custom_text", ["Personalized"]), recipients: f(["nurse"], ["for Nurse"]), revenue_group: f("standard_gift", ["Planter for Nurse"]) } }
     : title.includes("Watering") ? { product: { product_format: f("watering_can", ["Watering Can"]), occasions: f(["yr-housewarming"], ["Housewarming"]), revenue_group: f("standard_gift", ["Housewarming"]) } }
+    : title === "Demo Echeveria" ? { product: { personalization: f("none", ["Plain Pot"]), revenue_group: f("standard_gift", ["Demo Echeveria"]) } }
     : { product: { product_format: f("planter", ["Pot"], 0.9), revenue_group: f("standard_gift", ["Pot"], 0.4) } };
-  let calls = 0;
-  const installFakes = (cat = catalog) => {
-    _setStorefrontFetcherForTests(async (url) => {
-      if (url.includes("/collections.json")) return { collections: [{ id: 77, handle: "gifts", title: "Gifts" }] };
-      if (url.includes("/collections/gifts/products.json")) return { products: [{ id: 5001 }, { id: 5002 }] };
-      return { products: url.includes("page=1") ? cat : [] };
+
+  const status = async () => {
+    const st = await call(null, "GET", "/gift-catalog/import/status", undefined, auth);
+    expect(st.status).toBe(200);
+    return new Map<string, any>(st.body.products.map((p: any) => [p.product_id, p]));
+  };
+  /** Builds the import items the weekly run would send (tokens from the status; answers for products that need one, up to `cap`). */
+  const prepareRun = async (cat = catalog, cap = 150) => {
+    const known = await status();
+    let answered = 0;
+    const items = cat.map((p) => {
+      const k = known.get(String(p.id));
+      const needs = !k || k.needs !== null || p.variants.some((v: any) => !k.classified_variant_ids.includes(String(v.id)));
+      const answer = needs && answered < cap ? (answered++, aiFor(p.title)) : null;
+      return { product: p, collections: colsFor(p.id), revision: k ? k.revision : "new", ...(answer ? { answer } : {}) };
     });
-    _setClassifierTransportForTests(async (body: any) => {
-      calls++;
-      const product = JSON.parse(body.messages[0].content).product;
-      expect(JSON.stringify(product)).not.toMatch(/DUP-1|WC-1|CP-1/);       // no SKUs leave the server
-      return { content: [{ type: "tool_use", name: "record_classification", input: aiFor(product.title) }] };
-    });
+    return { items, answered };
+  };
+  /** What the weekly run does: read the status, classify only what needs it (new, new variants, re-run requests), send details for the rest. */
+  const weeklyRun = async (cat = catalog, run = "weekly-test", cap = 150) => {
+    const { items, answered } = await prepareRun(cat, cap);
+    const r = await postImport(items, run);
+    expect(r.status).toBe(200);
+    return { ...r.body, answered };
   };
 
-  it("needs the private configuration before classifying; the configuration is write-only", async () => {
-    installFakes();
-    const r0 = await runGiftCatalog("test");
-    expect(r0.classified).toBe(0);
-    expect(r0.problems.join(" ")).toMatch(/No active classifier configuration/);
-    const up = await call("editor", "POST", "/gift-catalog/classifier-config", { prompt: "Synthetic test prompt for classification.", model: "test-model", rules: { threshold: 0.8 } });
-    expect(up.status).toBe(200);
-    expect(Object.keys(up.body)).toEqual(["version"]);
-    const list = await call("viewer", "GET", "/gift-catalog");
-    expect(JSON.stringify(list.body)).not.toContain("Synthetic test prompt");
-    expect(list.body.classifier.configVersion).toBe(up.body.version);
+  it("import endpoints need their own credential; sessions and other secrets are refused", async () => {
+    expect((await call(null, "GET", "/gift-catalog/import/status")).status).toBe(401);
+    expect((await call("admin", "POST", "/gift-catalog/import", { run: "weekly-test", items: [{}] })).status).toBe(401);
+    expect((await call(null, "POST", "/gift-catalog/import", { run: "weekly-test", items: [{}] }, { authorization: `Bearer ${FEED.split(":")[1]}` })).status).toBe(401);
+    delete process.env.GIFT_IMPORT_SECRET;
+    expect((await call(null, "GET", "/gift-catalog/import/status", undefined, auth)).status).toBe(401);
   });
 
   it("only the editor email may change anything; admin role grants nothing", async () => {
-    expect((await call("admin", "POST", "/gift-catalog/classifier-config", { prompt: "x".repeat(30), model: "m" })).status).toBe(403);
     expect((await call("admin", "POST", "/gift-catalog/corrections", { items: [{ target_type: "product", target_id: "5003", field: "revenue_group", value: "non_gift" }] })).status).toBe(403);
-    expect((await call("viewer", "POST", "/gift-catalog/refresh")).status).toBe(403);
+    expect((await call("viewer", "POST", "/gift-catalog/rerun", { all: true })).status).toBe(403);
+    expect((await call("editor", "POST", "/gift-catalog/refresh")).status).toBe(404);              // no in-app refresh or AI
+    expect((await call("editor", "POST", "/gift-catalog/classifier-config", { prompt: "x".repeat(30), model: "m" })).status).toBe(404);
   });
 
-  it("backfills automatically: clear fields apply, uncertain revenue stays Unclassified", async () => {
-    installFakes();
-    const r = await runGiftCatalog("test");
-    expect(r.classified).toBe(3);
-    expect(r.pending).toBe(0);
+  it("first weekly import: clear fields apply, uncertain revenue stays Unclassified; nothing is classified twice", async () => {
+    const r = await weeklyRun();
+    expect(r).toMatchObject({ classified: 3, details_saved: 0, rejected: 0 });
+    expect(r.version).toBe(1);
     const pot = await q("select field, value, status from gift_class_fields where product_id = '5003' order by field");
     expect(pot.find((x) => x.field === "revenue_group")).toMatchObject({ status: "needs_review" });
     const fd = await feed("/gift-classification/v1/variants");
@@ -222,13 +230,30 @@ describe("gift catalog storage and API", () => {
     expect((byV.get("50021") as any).effective).toMatchObject({ revenue_group: "standard_gift", occasions: ["yr-housewarming"] });
     expect((byV.get("50011") as any).effective.plant_included).toBe("yes");
     expect((byV.get("50012") as any).effective.plant_included).toBe("no");
-    // Duplicate SKUs cannot be used for matching.
     expect((byV.get("50011") as any).sku_unique).toBe(false);
     expect((byV.get("50021") as any).sku_unique).toBe(true);
-    // A second run with nothing changed classifies nothing.
-    calls = 0;
-    expect((await runGiftCatalog("test")).classified).toBe(0);
-    expect(calls).toBe(0);
+    // The next week: nothing new, so only details are sent and nothing changes.
+    const again = await weeklyRun();
+    expect(again).toMatchObject({ answered: 0, classified: 0, details_saved: 3, version: null });
+    const last = await call("viewer", "GET", "/gift-catalog");
+    expect(last.body.lastImport).toMatchObject({ run: "weekly-test", details_saved: 3 });
+  });
+
+  it("invalid items are rejected one by one; answers outside the vocabulary or without evidence go to review", async () => {
+    const r = await postImport([{ product: { id: "abc" } }, { product: raw(5009, "Demo Odd Pot", [{ id: 50091, title: "Default Title" }]), collections: [], revision: "new",
+      answer: { product: { product_format: f("spaceship", ["Pot"]), revenue_group: f("corporate_gift", ["for your whole team"]) } } }]);
+    expect(r.status).toBe(200);
+    expect(r.body.results.map((x: any) => x.outcome)).toEqual(["rejected", "classified"]);
+    expect(r.body.results[0].error).toMatch(/import format \(product\./);
+    // Long tags (as some real products carry) are accepted; a bad item names its product id.
+    const longTag = await postImport([{ product: { ...raw(5010, "Demo Subscription Box", [{ id: 50101, title: "Default Title" }]), tags: ["x".repeat(1500)] }, collections: [], revision: "new" },
+      { product: { ...raw(5011, "Demo Broken", [{ id: 50111, title: "Default Title" }]), variants: [] }, collections: [], revision: "new" }]);
+    expect(longTag.body.results.map((x: any) => [x.product_id, x.outcome])).toEqual([["5010", "details_saved"], ["5011", "rejected"]]);
+    await q("delete from gift_class_variant_history where product_id = '5010'");
+    await q("delete from gift_catalog_products where product_id = '5010'");
+    const rows = await q("select field, value, status from gift_class_fields where product_id = '5009' and field in ('product_format','revenue_group') order by field");
+    expect(rows).toEqual([{ field: "product_format", value: null, status: "needs_review" }, { field: "revenue_group", value: "corporate_gift", status: "needs_review" }]);
+    expect((await postImport([], "weekly-test")).status).toBe(422);
   });
 
   it("feed refuses missing or wrong credentials", async () => {
@@ -237,33 +262,40 @@ describe("gift catalog storage and API", () => {
     expect((await call("admin", "GET", "/gift-classification/v1/variants")).status).toBe(401);
   });
 
-  it("corrections lock fields that survive content changes; history keeps the earlier version", async () => {
-    installFakes();
+  it("corrections lock fields; a re-run request is picked up by the next weekly run and leaves locks; history keeps earlier versions", async () => {
     const before = (await feed("/gift-classification/v1/versions")).body.current;
     const c = await call("editor", "POST", "/gift-catalog/corrections", { items: [{ target_type: "product", target_id: "5003", field: "revenue_group", value: "non_gift" }] });
     expect(c.status).toBe(200);
     expect(c.body.version).toBe(before + 1);
-    // The product's description changes: it is reclassified automatically, but the locked field stays.
-    const changed = catalog.map((p) => p.id === 5003 ? { ...p, body_html: "<p>Now glazed blue.</p>" } : p);
-    installFakes(changed);
-    const r = await runGiftCatalog("test");
-    expect(r.changed).toBe(1);
-    expect(r.classified).toBe(1);
-    const row = (await q("select value, status, locked from gift_class_fields where product_id = '5003' and field = 'revenue_group'"))[0];
-    expect(row).toMatchObject({ value: "non_gift", status: "manual", locked: true });
-    // Reading the earlier version gives exactly what it said then.
+    const rr = await call("editor", "POST", "/gift-catalog/rerun", { product_ids: ["5003"] });
+    expect(rr.body.requested).toBe(1);
+    const st = await call(null, "GET", "/gift-catalog/import/status", undefined, auth);
+    expect(st.body.products.find((p: any) => p.product_id === "5003").needs).toBe("rerun_requested");
+    const r = await weeklyRun();
+    expect(r.answered).toBe(1);
+    expect((await q("select value, status, locked from gift_class_fields where product_id = '5003' and field = 'revenue_group'"))[0])
+      .toMatchObject({ value: "non_gift", status: "manual", locked: true });
     const old = await feed(`/gift-classification/v1/variants?version=${before}`);
     expect(old.body.variants.find((v: any) => v.variant_id === "50031").effective.revenue_group).toBe("unclassified");
     const now = await feed("/gift-classification/v1/variants");
     expect(now.body.variants.find((v: any) => v.variant_id === "50031").effective.revenue_group).toBe("non_gift");
-    // Unlocking asks for a new automatic run, which may replace the value.
+    // Unlocking asks the next weekly run to classify it again, which may replace the value.
     await setLock("product", "5003", "revenue_group", false, EDITOR);
     expect((await pendingProducts(10)).map((x) => x.product_id)).toEqual(["5003"]);
-    await runGiftCatalog("test", { skipRead: true });
-    const after = (await q("select status, locked from gift_class_fields where product_id = '5003' and field = 'revenue_group'"))[0];
-    expect(after).toMatchObject({ status: "needs_review", locked: false });
+    await weeklyRun();
+    expect((await q("select status, locked from gift_class_fields where product_id = '5003' and field = 'revenue_group'"))[0]).toMatchObject({ status: "needs_review", locked: false });
     const audit = await q("select action from gift_class_audit where product_id = '5003' order by id");
-    expect(audit.map((a) => a.action)).toEqual(expect.arrayContaining(["auto", "correct", "unlock"]));
+    expect(audit.map((a) => a.action)).toEqual(expect.arrayContaining(["auto", "correct", "rerun", "unlock"]));
+  });
+
+  it("a content change without a re-run request is shown as changed and waits; it is not reclassified by the weekly run", async () => {
+    const changed = catalog.map((p) => p.id === 5002 ? { ...p, body_html: "<p>Now in copper.</p>" } : p);
+    const r = await weeklyRun(changed);
+    expect(r.answered).toBe(0);
+    const st = await call(null, "GET", "/gift-catalog/import/status", undefined, auth);
+    expect(st.body.products.find((p: any) => p.product_id === "5002")).toMatchObject({ classified: true, content_changed_since_classified: true, needs: null });
+    expect((await call("viewer", "GET", "/gift-catalog?queue=pending")).body.items.map((x: any) => x.product_id)).toContain("5002");
+    await weeklyRun(catalog);       // back to the original details
   });
 
   it("bulk edit previews first and refuses a stale preview", async () => {
@@ -271,21 +303,20 @@ describe("gift catalog storage and API", () => {
     const pv = await call("editor", "POST", "/gift-catalog/bulk/preview", body);
     expect(pv.status).toBe(200);
     expect(pv.body.plan.map((x: any) => x.next)).toEqual([["christmas", "yr-housewarming"], ["christmas"]]);
-    expect((await q("select count(*)::int n from gift_class_audit where action = 'bulk'"))[0].n).toBe(0);   // preview writes nothing
+    expect((await q("select count(*)::int n from gift_class_audit where action = 'bulk'"))[0].n).toBe(0);
     await correct([{ target_type: "product", target_id: "5001", field: "occasions", value: ["national-nurses-week"] }], EDITOR, "correct");
     expect((await call("editor", "POST", "/gift-catalog/bulk/apply", { ...body, token: pv.body.token })).status).toBe(409);
     const pv2 = await call("editor", "POST", "/gift-catalog/bulk/preview", body);
     const ap = await call("editor", "POST", "/gift-catalog/bulk/apply", { ...body, token: pv2.body.token });
     expect(ap.status).toBe(200);
-    const occ = (await q("select value from gift_class_fields where target_id = '5001' and field = 'occasions'"))[0].value;
-    expect(occ).toEqual(["christmas", "national-nurses-week"]);
+    expect((await q("select value from gift_class_fields where target_id = '5001' and field = 'occasions'"))[0].value).toEqual(["christmas", "national-nurses-week"]);
   });
 
   it("queues and filters list products; versions only grow when something changed", async () => {
     const rv = await call("viewer", "GET", "/gift-catalog?queue=needs_review");
-    expect(rv.body.items.map((x: any) => x.product_id)).toEqual(["5003"]);
+    expect(rv.body.items.map((x: any) => x.product_id)).toEqual(["5003", "5009"]);
     const un = await call("viewer", "GET", "/gift-catalog?queue=unclassified");
-    expect(un.body.items.map((x: any) => x.product_id)).toEqual(["5003"]);
+    expect(un.body.items.map((x: any) => x.product_id)).toEqual(["5003", "5009"]);
     const occ = await call("viewer", "GET", "/gift-catalog?occasion=christmas");
     expect(occ.body.items.length).toBe(2);
     const v = (await feed("/gift-classification/v1/versions")).body.current;
@@ -296,49 +327,17 @@ describe("gift catalog storage and API", () => {
     expect(detail.body.canEdit).toBe(false);
   });
 
-  it("an incomplete catalog read changes nothing and removes nothing", async () => {
-    _setStorefrontFetcherForTests(async () => { throw new Error("network down"); });
-    const r = await runGiftCatalog("test");
-    expect(r.outcome).not.toBe("succeeded");
-    expect((await q("select count(*)::int n from gift_catalog_products where removed_at is not null"))[0].n).toBe(0);
-    const saved = await saveCatalog([], false);
-    expect(saved.removed).toBe(0);
+  it("a new variant on a known product is classified by the next weekly run", async () => {
+    const withNew = catalog.map((p) => p.id === 5002 ? raw(5002, "Housewarming Watering Can", [{ id: 50021, title: "Default Title", sku: "WC-1" }, { id: 50022, title: "Pack of 10", sku: "WC-10" }]) : p);
+    const r = await weeklyRun(withNew);
+    expect(r.answered).toBe(1);
+    const v = (await feed("/gift-classification/v1/variants")).body.variants.find((x: any) => x.variant_id === "50022");
+    expect(v.effective).toMatchObject({ pack_size: 10, sales_format: "multipack", revenue_group: "standard_gift" });
   });
 
-  it("a failed classification is retried next run and recorded, not applied", async () => {
-    installFakes();
-    _setClassifierTransportForTests(async () => { throw new Error("Classifier returned HTTP 529."); });
-    await q("update gift_catalog_products set rerun_requested_at = now() where product_id = '5002'");
-    const r = await runGiftCatalog("test", { skipRead: true });
-    expect(r.failed).toBe(1);
-    expect((await pendingProducts(10)).map((x) => x.product_id)).toEqual(["5002"]);
-    expect((await q("select value from gift_class_fields where product_id = '5002' and field = 'product_format'"))[0].value).toBe("watering_can");
-  });
-
-  it("classification waits until every collection's membership has been read once", async () => {
-    installFakes();
-    await q("insert into gift_catalog_collections (collection_id, handle, title) values ('88', 'new-coll', 'New collection')");
-    await q("update gift_catalog_products set rerun_requested_at = now() where product_id = '5001'");
-    calls = 0;
-    const held = await runGiftCatalog("test", { skipRead: true });
-    expect(calls).toBe(0);
-    expect(held.classified).toBe(0);
-    await q("update gift_catalog_collections set read_at = now() where collection_id = '88'");
-    const r = await runGiftCatalog("test", { skipRead: true });
-    expect(r.classified).toBeGreaterThan(0);
-  });
-
-  // ---------------------------------------------------------------- release blockers 1-3 (storage and feed)
+  // ---------------------------------------------------------------- release blockers 1-3 and Bulk Apply
   it("blocker 1: a personalized variant in review reaches the feed as unknown with its review flag", async () => {
-    installFakes();
-    const cat = [...catalog, raw(5004, "Demo Echeveria", [{ id: 50041, title: "Plain Pot", sku: "EC-1" }, { id: 50042, title: "Personalized Pot", sku: "EC-2" }], "<p>A demo plant.</p>")];
-    installFakes(cat);
-    _setClassifierTransportForTests(async (body: any) => {
-      const product = JSON.parse(body.messages[0].content).product;
-      const input = product.title === "Demo Echeveria" ? { product: { personalization: f("none", ["Plain Pot"]), revenue_group: f("standard_gift", ["Demo Echeveria"]) } } : aiFor(product.title);
-      return { content: [{ type: "tool_use", name: "record_classification", input }] };
-    });
-    await runGiftCatalog("test");
+    await weeklyRun([...catalog, raw(5004, "Demo Echeveria", [{ id: 50041, title: "Plain Pot", sku: "EC-1" }, { id: 50042, title: "Personalized Pot", sku: "EC-2" }], "<p>A demo plant.</p>")]);
     const fd = await feed("/gift-classification/v1/variants");
     const v = fd.body.variants.find((x: any) => x.variant_id === "50042");
     expect(v.effective.personalization).toBeNull();
@@ -346,7 +345,7 @@ describe("gift catalog storage and API", () => {
     expect(fd.body.variants.find((x: any) => x.variant_id === "50041").effective.personalization).toBe("none");
   });
 
-  it("blocker 2: an automatic update waits for a correction in progress and never replaces the lock", async () => {
+  it("blocker 2: an imported answer waits for a correction in progress and never replaces the lock", async () => {
     const p = (await loadProduct("5003"))!;
     const client = await getPool().connect();
     try {
@@ -356,9 +355,9 @@ describe("gift catalog storage and API", () => {
                           values ('product','5003','5003','product_format','"gift_box"','manual',true,'editor')
                           on conflict (target_type, target_id, field) do update set value = excluded.value, status = 'manual', locked = true`);
       let done = false;
-      const auto = applyAutomatic("5003", p.content_hash, { product: { product_format: f("planter", ["Pot"], 0.99) } }, "gc-test", 0.8).then((r) => { done = true; return r; });
+      const auto = applyAutomatic("5003", p.content_hash, { product: { product_format: f("planter", ["Pot"], 0.99) } }, "weekly-test", 0.8).then((r) => { done = true; return r; });
       await new Promise((r) => setTimeout(r, 300));
-      expect(done).toBe(false);                                   // blocked behind the correction
+      expect(done).toBe(false);
       await client.query("commit");
       await auto;
     } finally { client.release(); }
@@ -366,33 +365,26 @@ describe("gift catalog storage and API", () => {
       .toMatchObject({ value: "gift_box", status: "manual", locked: true });
   });
 
-  it("blocker 2: answers for changed content or after a re-run request are refused and write nothing", async () => {
-    const before = await q("select count(*)::int n from gift_class_runs where product_id = '5002'");
-    await expect(applyAutomatic("5002", "0".repeat(32), { product: { product_format: f("planter", ["Watering Can"]) } }, "gc-test", 0.8)).rejects.toBeInstanceOf(StaleAnswerError);
-    const p = (await loadProduct("5002"))!;
-    const askedAt = new Date(Date.now() - 60_000);
-    await q("update gift_catalog_products set rerun_requested_at = now() where product_id = '5002'");
-    await expect(applyAutomatic("5002", p.content_hash, { product: { product_format: f("planter", ["Watering Can"]) } }, "gc-test", 0.8, askedAt)).rejects.toBeInstanceOf(StaleAnswerError);
-    expect(await q("select count(*)::int n from gift_class_runs where product_id = '5002'")).toEqual(before);
+  it("blocker 2: answers for content that changed meanwhile are refused and write nothing", async () => {
+    const before = await q("select count(*)::int n from gift_class_runs where product_id = '5002' and outcome = 'classified'");
+    await expect(applyAutomatic("5002", "0".repeat(32), { product: { product_format: f("planter", ["Watering Can"]) } }, "weekly-test", 0.8)).rejects.toBeInstanceOf(StaleAnswerError);
+    expect(await q("select count(*)::int n from gift_class_runs where product_id = '5002' and outcome = 'classified'")).toEqual(before);
     expect((await q("select value from gift_class_fields where target_id = '5002' and field = 'product_format'"))[0].value).toBe("watering_can");
   });
 
   it("blocker 3: old versions keep their own SKU, titles and SKU uniqueness after SKU changes and new duplicates", async () => {
-    installFakes();
-    await runGiftCatalog("test");                                  // settle current state
+    await weeklyRun();
     const v0 = (await feed("/gift-classification/v1/versions")).body.current;
     const at = async (ver: number, id: string) => (await feed(`/gift-classification/v1/variants?version=${ver}`)).body.variants.find((x: any) => x.variant_id === id);
     expect(await at(v0, "50021")).toMatchObject({ sku: "WC-1", sku_unique: true, product_title: "Housewarming Watering Can" });
-    // The watering can's SKU changes, and a new product reuses another product's SKU.
     const next = [...catalog.map((p) => p.id === 5002 ? { ...p, title: "Housewarming Watering Can (Renamed)", variants: p.variants.map((v: any) => ({ ...v, sku: "WC-2" })) } : p),
       raw(5005, "Demo Mini Pot", [{ id: 50051, title: "Default Title", sku: "CP-1" }])];
-    installFakes(next);
-    await runGiftCatalog("test");
+    const r = await weeklyRun(next);
+    expect(r.answered).toBe(1);                                    // only the new product is classified; the rename is details only
     const v1 = (await feed("/gift-classification/v1/versions")).body.current;
     expect(v1).toBeGreaterThan(v0);
     expect(await at(v1, "50021")).toMatchObject({ sku: "WC-2", sku_unique: true, product_title: "Housewarming Watering Can (Renamed)" });
-    expect(await at(v1, "50031")).toMatchObject({ sku: "CP-1", sku_unique: false });     // now shared with the new product
-    // The earlier version is unchanged.
+    expect(await at(v1, "50031")).toMatchObject({ sku: "CP-1", sku_unique: false });
     expect(await at(v0, "50021")).toMatchObject({ sku: "WC-1", sku_unique: true, product_title: "Housewarming Watering Can" });
     expect(await at(v0, "50031")).toMatchObject({ sku: "CP-1", sku_unique: true });
     expect(await at(v0, "50051")).toBeUndefined();
@@ -404,7 +396,6 @@ describe("gift catalog storage and API", () => {
     expect(pv.status).toBe(200);
     const auditBefore = (await q("select count(*)::int n from gift_class_audit where action = 'bulk'"))[0].n;
     let hookRan = false;
-    // Another correction commits (on its own connection) after Bulk Apply's first read, before it takes the locks.
     _setBulkApplyHookForTests(async () => {
       hookRan = true;
       await correct([{ target_type: "product", target_id: "5002", field: "recipients", value: ["new_homeowner"] }], EDITOR, "correct");
@@ -418,11 +409,66 @@ describe("gift catalog storage and API", () => {
     expect((await q("select value, status, locked from gift_class_fields where target_id = '5002' and field = 'recipients'"))[0])
       .toMatchObject({ value: ["new_homeowner"], status: "manual", locked: true });
     expect((await q("select count(*)::int n from gift_class_audit where action = 'bulk'"))[0].n).toBe(auditBefore);
-    // Previewing again shows the correction, and that token applies.
     const pv2 = await call("editor", "POST", "/gift-catalog/bulk/preview", body);
     expect(pv2.body.plan.find((x: any) => x.product_id === "5002").next).toEqual(["friend", "new_homeowner"]);
     const ap2 = await call("editor", "POST", "/gift-catalog/bulk/apply", { ...body, token: pv2.body.token });
     expect(ap2.status).toBe(200);
     expect((await q("select value from gift_class_fields where target_id = '5002' and field = 'recipients'"))[0].value).toEqual(["friend", "new_homeowner"]);
+  });
+
+  // ---------------------------------------------------------------- review 3: deferred variants and outdated imports
+  it("a product deferred past the per-run limit keeps its new variants in the queue until it is classified", async () => {
+    const withNew = catalog.map((p) => p.id === 5001 ? raw(5001, "Personalized Planter for Nurse",
+      [{ id: 50011, title: "With Succulent", sku: "DUP-1" }, { id: 50012, title: "Pot Only", sku: "DUP-1" }, { id: 50013, title: "Pack of 5", sku: "PN-5" }],
+      "<p>A personalized planter for nurse appreciation.</p>") : p);
+    // Run 1: nothing may be classified (limit 0), so the new variant only arrives as catalog details.
+    const r1 = await weeklyRun(withNew, "weekly-test", 0);
+    expect(r1.answered).toBe(0);
+    expect((await status()).get("5001").needs).toBe("new_variants");     // still queued although the variant is now known
+    // Run 2: it is classified and leaves the queue.
+    const r2 = await weeklyRun(withNew);
+    expect(r2.answered).toBe(1);
+    expect((await status()).get("5001").needs).toBeNull();
+    const v = (await feed("/gift-classification/v1/variants")).body.variants.find((x: any) => x.variant_id === "50013");
+    expect(v.effective).toMatchObject({ pack_size: 5, sales_format: "multipack" });
+  });
+
+  it("a delayed import is refused whole after a newer import or a re-run request, without touching details or the request", async () => {
+    // Two runs prepared from the same status: the older one is delayed.
+    const older = await prepareRun(catalog.map((p) => p.id === 5002 ? { ...p, title: "Housewarming Watering Can (old copy)" } : p));
+    const rerunFirst = await prepareRun();
+    // 5002 needs an answer in both, so force one in each (the editor asked for a re-run).
+    await call("editor", "POST", "/gift-catalog/rerun", { product_ids: ["5002"] });
+    const fresh = await prepareRun();
+    const freshItem = fresh.items.find((x: any) => x.product.id === 5002)!;
+    expect(freshItem.answer).toBeTruthy();
+    // The newer import lands first.
+    const newer = await postImport([{ ...freshItem, answer: { product: { product_format: f("watering_can", ["Watering Can"]), recipients: f(["new_homeowner"], ["Housewarming"]),
+      revenue_group: f("standard_gift", ["Housewarming"]) } } }], "weekly-new");
+    expect(newer.body.results[0].outcome).toBe("classified");
+    // The delayed one (prepared before the re-run request and before the newer import) arrives: refused, nothing changes.
+    const oldItem = { ...older.items.find((x: any) => x.product.id === 5002)!, answer: { product: { product_format: f("planter", ["Watering Can"]), revenue_group: f("event_gift", ["Watering Can"]) } } };
+    const late = await postImport([oldItem], "weekly-old");
+    expect(late.body.results[0]).toMatchObject({ outcome: "rejected" });
+    expect(late.body.results[0].error).toMatch(/^Outdated/);
+    expect(late.body.version).toBeNull();
+    expect((await q("select title from gift_catalog_products where product_id = '5002'"))[0].title).toBe("Housewarming Watering Can");
+    expect((await q("select value from gift_class_fields where target_type = 'product' and target_id = '5002' and field = 'product_format'"))[0].value).toBe("watering_can");
+    expect((await q("select value from gift_class_fields where target_type = 'product' and target_id = '5002' and field = 'revenue_group'"))[0].value).toBe("standard_gift");
+    // A re-run requested after an import was prepared: that import is refused and the request stays pending.
+    const prepared = await prepareRun();
+    await call("editor", "POST", "/gift-catalog/rerun", { product_ids: ["5002"] });
+    const stale = prepared.items.find((x: any) => x.product.id === 5002)!;
+    const r = await postImport([{ ...stale, answer: aiFor("Housewarming Watering Can") }], "weekly-stale");
+    expect(r.body.results[0].outcome).toBe("rejected");
+    expect((await status()).get("5002").needs).toBe("rerun_requested");
+    // A details-only item from an outdated read is refused too (its title would roll back the catalog).
+    const r2 = await postImport([{ ...rerunFirst.items.find((x: any) => x.product.id === 5002)!, product: { ...catalog[1], title: "Stale title" } }], "weekly-stale");
+    expect(r2.body.results[0].outcome).toBe("rejected");
+    expect((await q("select title from gift_catalog_products where product_id = '5002'"))[0].title).toBe("Housewarming Watering Can");
+    // A fresh run settles it.
+    const settle = await weeklyRun();
+    expect(settle.rejected).toBe(0);
+    expect((await status()).get("5002").needs).toBeNull();
   });
 });
