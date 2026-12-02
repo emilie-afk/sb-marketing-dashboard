@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useApi, Async, Section, Tabs, range, money, fmt, api, Drawer, Unavailable, BUSINESS_NAMES, when } from "../lib";
-import { MetricTile, TrendPanel, AdvertisingBlock, PromotionList, WorkBlock, ProductsBlock, VendorTable, PeriodBar, ActivityList, SourceLine, VendorDetail } from "../components";
+import { MetricTile, TrendPanel, AdvertisingBlock, ScorecardAdTotals, PromotionList, WorkBlock, ProductsBlock, VendorTable, PeriodBar, ActivityList, SourceLine, VendorDetail } from "../components";
 import { periodQuery } from "./Overview";
 import { GiftLinkEditor, PromotionForm } from "./GiftCalendar";
 import { ListingReviews } from "./ListingReviews";
@@ -147,7 +147,9 @@ function Advertising({ id, period, setPeriod, role }: { id: string; period: Peri
       <Bar d={d} setPeriod={setPeriod} />
       <div className="toolbar"><label><input type="checkbox" checked={zero} onChange={(e) => setZero(e.target.checked)} /> Include zero-spend campaigns</label>
         <span className="sub">Historical performance for {d.period.label}. Current status is shown with the time it was observed.</span></div>
-      <AdvertisingBlock platforms={d.platforms} showBusiness={false} />
+      {d.scorecard && <Section title="Totals from the EOS scorecard"><ScorecardAdTotals t={d.scorecard} /></Section>}
+      {(d.platforms.length > 0 || !d.scorecard) && <AdvertisingBlock platforms={d.platforms} showBusiness={false} />}
+      {!d.platforms.length && d.scorecard && <div className="sub">No campaign-level results have been sent for this business, so only the scorecard totals are shown.</div>}
       {role !== "viewer" && zero && <ZeroSpendIncluder platforms={d.platforms} />}
     </>)}</Async>;
 }

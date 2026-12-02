@@ -45,6 +45,17 @@ describe("scorecard week columns (invented layout)", () => {
     expect(out.flatMap((b) => b.observations).some((o) => o.metric === "revenue")).toBe(false);
   });
 
+  it("reads the second business's weekly revenue (for its revenue ÷ ad spend), never the first business's", () => {
+    const s = sheet([["Sales", "Everything", 100, 110, 400, 120, 130, 140], [null, "Second business", 20, null, 80, 25, null, null],
+      ["Advertising", "Google spend", 10, 11, 40, 12, null, null], [null, "Ad total", 10, 11, 40, 12, 0, 0], [null, "Second business", 3, null, 9, 4, null, null]]);
+    const out = parseEosWeeks([s], L, { today: "2030-11-20" });
+    const p2s = (start: string) => out.find((b) => b.business === "p2s" && b.start === start)?.observations.map((o) => [o.metric, o.value]);
+    expect(p2s("2030-10-19")).toEqual([["ad_spend", 3], ["revenue", 20]]);
+    expect(p2s("2030-11-02")).toEqual([["ad_spend", 4], ["revenue", 25]]);
+    expect(p2s("2030-10-26")).toBeUndefined();   // both blank: nothing sent
+    expect(out.filter((b) => b.business === "sb").flatMap((b) => b.observations).some((o) => o.metric === "revenue")).toBe(false);
+  });
+
   it("the reporting week due by a date: Saturday to Friday, from the Tuesday after", () => {
     expect(dueReportWeek("2026-11-20")).toEqual({ start: "2026-11-07", end: "2026-11-13" });   // Friday
     expect(dueReportWeek("2026-11-17")).toEqual({ start: "2026-11-07", end: "2026-11-13" });   // Tuesday: due

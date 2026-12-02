@@ -299,8 +299,8 @@ export function weekHeader(text: string, tabYear: number, groupMonth: number | n
 /**
  * Scorecard week columns → weekly figures, for weeks that have ended: the funnel rates as reported and ad spend
  * (first-business total and per platform; second business). These fill weeks the weekly report submission has not
- * sent; where both have the same week, the dashboard uses the submission. Revenue is not read from week columns
- * (daily figures cover it). Blank and error cells are skipped, never sent as zero.
+ * sent; where both have the same week, the dashboard uses the submission. The first business's revenue is not read from
+ * week columns (daily figures cover it); the second business's is, for its revenue ÷ ad spend. Blank and error cells are skipped, never sent as zero.
  */
 export function parseEosWeeks(sheets: Sheet[], layout: ScorecardLayout, opts: { fromYear?: number; today: string }): WeekBatch[] {
   const L = layout.monthly;
@@ -332,6 +332,8 @@ export function parseEosWeeks(sheets: Sheet[], layout: ScorecardLayout, opts: { 
       for (const p of ads.platforms) add(sb, "ad_spend", p.scope, p.v, p.label);
       add(sb, "ad_spend", "all", ads.total, layout.totals.sb);
       add(p2s, "ad_spend", "all", ads.p2s, L.p2sAdLabel);
+      // The second business's revenue too, so its revenue ÷ ad spend can be read from the scorecard for the same weeks.
+      add(p2s, "revenue", "all", col.val[L.p2sRevenue], layout.totals.p2s);
       if (sb.length) out.push({ business: "sb", start: w.start, end: w.end, observations: sb, notes: ads.notes });
       if (p2s.length) out.push({ business: "p2s", start: w.start, end: w.end, observations: p2s, notes: [] });
     }

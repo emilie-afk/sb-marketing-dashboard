@@ -3,7 +3,7 @@
 import { describe, it, expect } from "vitest";
 import { createElement as h } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { VendorDetail, AdCoverage } from "../src/components";
+import { VendorDetail, AdCoverage, ScorecardAdTotals } from "../src/components";
 import { includedAndGaps } from "../server/routes/dashboard";
 
 const text = (el: any) => renderToStaticMarkup(el).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
@@ -51,5 +51,20 @@ describe("advertising coverage", () => {
     expect(t).toContain("CPA and ROAS: Nov 2 to 8, 2030 · not reported: Nov 1, 2030, Nov 9 to 30, 2030");
     // Withheld CPA/ROAS claims no coverage.
     expect(text(h(AdCoverage, { c: { spend, purchases: null } }))).toBe("Spend: Nov 1 to 30, 2030");
+  });
+});
+
+describe("scorecard ad totals", () => {
+  it("shows total ad spend and revenue ÷ ad spend with the scorecard as source and the periods included", () => {
+    const t = { spend: fig(250), revenue: fig(1000), roas: fig(4), source: { id: "sheet.eos_scorecard", label: "EOS scorecard (month totals)", updatedAt: null },
+      coverage: { periods: [{ start: "2030-11-02", end: "2030-11-08" }], gaps: [{ start: "2030-11-09", end: "2030-11-15" }], complete: false } };
+    const out = text(h(ScorecardAdTotals, { t }));
+    expect(out).toContain("Total ad spend $250.00");
+    expect(out).toContain("ROAS (revenue ÷ ad spend) 4.00x");
+    expect(out).toContain("not ad-attributed");
+    expect(out).toContain("From EOS scorecard (month totals)");
+    expect(out).toContain("Spend: Nov 2 to 8, 2030 · not reported: Nov 9 to 15, 2030");
+    const none = text(h(ScorecardAdTotals, { t: { ...t, revenue: { state: "missing", value: null }, roas: { state: "missing", value: null, note: "x" } } }));
+    expect(none).toMatch(/ROAS \(revenue ÷ ad spend\) Missing/);
   });
 });

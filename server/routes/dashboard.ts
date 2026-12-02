@@ -6,7 +6,7 @@ import type { Router } from "../router";
 import { trackerWorkRows } from "../trackerTasks";
 import { query, one } from "../db";
 import { badRequest, notFound } from "../http";
-import { compared, trend, metricDefs, metricValue } from "../metricQuery";
+import { compared, trend, metricDefs, metricValue, observationsFor, baseTotal, sourceRefs } from "../metricQuery";
 import { DateRange, isIsoDate, addDays, eachDay, dayCount, comparisonPeriod, ComparisonKind, todayIn, OPERATIONS_TZ, formatRange, dueReportWeek } from "../../shared/dates";
 import { Fig, fig, missing, notApplicable, sumFigs, ratio, purchaseCpa, change } from "../../shared/metrics";
 import { rankingScopeLabel, totalWithBreakdown, trackedChannels } from "../../shared/scope";
@@ -143,6 +143,27 @@ export function includedAndGaps(range: DateRange, periods: DateRange[]) {
   }
   return { periods: uniq, gaps, complete: gaps.length === 0 };
 }
+
+/**
+ * Total ad spend and revenue ÷ ad spend for a business, read from the EOS scorecard only (its month totals, or its
+ * weeks wholly inside the range). Revenue ÷ ad spend is the scorecard's own measure ("Ad spent % on total revenue",
+ * inverted): all revenue, not ad-attributed sales. It is given only when revenue covers exactly the ad spend's periods.
+ */
+export async function scorecardAdTotals(b: string, range: DateRange) {
+  const rows = (await observationsFor(b, ["ad_spend", "revenue"], "all", range)).filter((r) => r.source_id === EOS_SOURCE_ID);
+  const spend = baseTotal(rows, "ad_spend", range), revenue = baseTotal(rows, "revenue", range);
+  if (spend.value.value === null) return null;
+  const periods = (t: typeof spend) => (t.coverage.status === "unsupported" ? [] : t.coverage.periods.map((p) => ({ start: p.start, end: p.end })));
+  const sp = periods(spend), same = JSON.stringify(sp) === JSON.stringify(periods(revenue));
+  return {
+    spend: spend.value,
+    revenue: same ? revenue.value : missing("The scorecard has no revenue for the same periods as the ad spend"),
+    roas: same ? ratio(revenue.value, spend.value) : missing("The scorecard has no revenue for the same periods as the ad spend"),
+    coverage: includedAndGaps(range, sp),
+    source: (await sourceRefs([EOS_SOURCE_ID]))[0] ?? null,
+  };
+}
+const EOS_SOURCE_ID = "sheet.eos_scorecard";
 
 export async function advertising(b: string | null, range: DateRange, includeZero = false) {
   const rows = await query<any>(
@@ -509,7 +530,8 @@ export function registerDashboard(r: Router) {
           channel: url.searchParams.get("channel") || undefined, vendor: url.searchParams.get("vendor") || undefined, category: url.searchParams.get("category") || undefined })), periodLabel: formatRange(range) };
       case "advertising":
         if (!range) return empty;
-        return { period: { ...range, label: formatRange(range) }, platforms: await advertising(b, range, url.searchParams.get("zero") === "1") };
+        return { period: { ...range, label: formatRange(range) }, platforms: await advertising(b, range, url.searchParams.get("zero") === "1"),
+          scorecard: b === "p2s" ? await scorecardAdTotals(b, range) : null };
       case "promotions":
         return { promotions: await promotionList(b), today };
       case "activities":

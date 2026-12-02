@@ -158,6 +158,17 @@ describe("calendar-day counting across a month", () => {
     const { metricValue } = await import("../server/metricQuery");
     expect((await metricValue("p2s", "revenue", "all", apr)).value.value).toBe(500);
     expect((await metricValue("p2s", "ad_spend", "all", apr)).value.value).toBe(90);
+    // P2S Advertising: total ad spend and revenue ÷ ad spend straight from the scorecard (no campaign rows needed).
+    const p2sAds = (await call("viewer", "GET", `/business/p2s/advertising?start=${apr.start}&end=${apr.end}`)).body;
+    expect(p2sAds.platforms).toEqual([]);
+    expect(p2sAds.scorecard.spend).toMatchObject({ state: "value", value: 90 });
+    expect(p2sAds.scorecard.revenue).toMatchObject({ state: "value", value: 500 });
+    expect(p2sAds.scorecard.roas.value).toBeCloseTo(500 / 90, 6);
+    expect(p2sAds.scorecard.coverage).toEqual({ periods: [{ start: "2025-04-01", end: "2025-04-30" }], gaps: [], complete: true });
+    expect(p2sAds.scorecard.source.label).toBeTruthy();
+    // No scorecard ad spend for the range: no totals block; other businesses never get one.
+    expect((await call("viewer", "GET", `/business/p2s/advertising?start=2025-05-01&end=2025-05-31`)).body.scorecard).toBeNull();
+    expect((await call("viewer", "GET", `/business/sb/advertising?start=${apr.start}&end=${apr.end}`)).body.scorecard).toBeNull();
     expect((await metricValue("sb", "revenue", "channel:amazon", apr)).value.value).toBe(1000);
     // May has not been filled in (its total ad spend formula shows 0): nothing is sent for it.
     expect((await q("select count(*)::int n from observations where source_id = 'sheet.eos_scorecard' and period_start = '2025-05-01'"))[0].n).toBe(0);
