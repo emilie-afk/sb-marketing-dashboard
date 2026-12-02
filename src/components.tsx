@@ -14,6 +14,20 @@ export function AdCoverage({ c }: { c?: { spend: Cov; purchases: Cov | null } })
     {label}: {x.periods.length ? ranges(x.periods) : "none reported"}{x.gaps.length ? <> · <b>not reported: {ranges(x.gaps)}</b></> : null}</div>;
   return <>{line(same ? "Spend, CPA and ROAS" : "Spend", c.spend)}{c.purchases && !same && line("CPA and ROAS", c.purchases)}</>;
 }
+/** Total ad spend and revenue ÷ ad spend as the EOS scorecard reports them, with the periods included. */
+export function ScorecardAdTotals({ t }: { t: any }) {
+  if (!t) return null;
+  return <div className="card flat">
+    <div className="grid g2">
+      <div className="metric"><div className="k">Total ad spend</div><div className={`v ${t.spend.state !== "value" ? "na" : ""}`}>{fmt(t.spend, "currency")}</div></div>
+      <div className="metric"><div className="k">ROAS (revenue ÷ ad spend)</div>
+        <div className={`v ${t.roas.state !== "value" ? "na" : ""}`} title={t.roas.note ?? ""}>{fmt(t.roas, "multiple")}</div>
+        <div className="asof">All revenue{t.revenue.value !== null ? ` (${fmt(t.revenue, "currency")})` : ""} divided by ad spend, as in the scorecard; not ad-attributed sales.</div></div>
+    </div>
+    <SourceLine sources={[t.source]} />
+    <AdCoverage c={{ spend: t.coverage, purchases: null }} />
+  </div>;
+}
 /** Where figures from another app or sheet come from, the dates they are for, and when that source last sent data. */
 export function SourceLine({ sources, period, what = "Figures for" }: { sources?: (Src | null)[] | null; period?: { start: string; end: string } | null; what?: string }) {
   const list = (sources ?? []).filter(Boolean) as Src[];
