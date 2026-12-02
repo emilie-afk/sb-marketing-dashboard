@@ -120,4 +120,34 @@ export async function seedDemo(log = console.log) {
   const rep = await one<{ id: string }>("insert into reports (kind, business_id, period_start, period_end, title, created_by) values ('weekly', null, $1, $2, 'Weekly report, demo week', 'demo-seed') returning id", [w0.start, w0.end]);
   await query("insert into report_revisions (report_id, revision, state, content, source_runs, created_by, published_at) values ($1, 1, 'published', $2, $3, 'demo-seed', now())", [rep!.id, JSON.stringify(snap.content), snap.runs]);
   log("demo: report");
+
+  // ---- gift catalog: invented products, classified through the same decision engine (no store, no AI call)
+  const { saveCatalog, applyAutomatic, commitVersion, correct } = await import("../server/giftCatalog/store");
+  const { normalizeProduct } = await import("../server/giftCatalog/catalog");
+  const ev = (value: unknown, e: string[], confidence = 0.95) => ({ value, evidence: e, confidence });
+  const demo: [number, string, string, string[], any][] = [
+    [910001, "Demo Personalized Planter for Corporate Favor", "<p>Add a name to each demo planter. Ideal corporate favor for teams.</p>", ["With Demo Succulent", "Planter Only"],
+      { product_format: ev("planter", ["Planter"]), personalization: ev("custom_text", ["Add a name"]), revenue_group: ev("corporate_gift", ["corporate favor"]) }],
+    [910002, "Demo Housewarming Watering Can", "<p>A demo watering can for a new home.</p>", ["Default Title"],
+      { product_format: ev("watering_can", ["Watering Can"]), occasions: ev(["yr-housewarming"], ["Housewarming"]), revenue_group: ev("standard_gift", ["Housewarming"]) }],
+    [910003, "Demo Personalized Planter for Nurse", "<p>Thank a demo nurse with a personalized planter.</p>", ["Default Title"],
+      { product_format: ev("planter", ["Planter"]), personalization: ev("custom_text", ["Personalized"]), recipients: ev(["nurse"], ["nurse"]), occasions: ev(["national-nurses-week"], ["Thank a demo nurse"], 0.6), revenue_group: ev("standard_gift", ["Thank a demo nurse"]) }],
+    [910004, "Demo Wedding Favor Planter", "<p>Demo wedding favors.</p>", ["Pack of 10", "Pack of 25"],
+      { product_format: ev("planter", ["Planter"]), occasions: ev(["yr-weddings"], ["Wedding"]), revenue_group: ev("event_gift", ["Wedding Favor"]) }],
+    [910005, "Demo Ceramic Pot", "<p>Glazed demo stoneware pot.</p>", ["Default Title"],
+      { product_format: ev("planter", ["Pot"], 0.9), revenue_group: ev("standard_gift", ["Pot"], 0.45) }],
+    [910006, "Demo Cactus Mug", "<p>Demo mug with a printed cactus.</p>", ["Default Title"],
+      { product_format: ev("accessory", ["Mug"]), accessory_subtype: ev("mug", ["Mug"]), personalization: ev("preset", ["printed cactus"]), revenue_group: ev("standard_gift", ["Mug"], 0.7) }],
+  ];
+  const prods = demo.map(([id, title, body, vs]) => normalizeProduct({ id, handle: `demo-${id}`, title, body_html: body, tags: [],
+    options: [{ name: "Style", values: vs }], variants: vs.map((v, i) => ({ id: id * 10 + i + 1, title: v, sku: `DEMO-${id}-${i + 1}`, option1: v, position: i + 1 })) }, []));
+  await saveCatalog(prods, true);
+  for (const [id, , , , product] of demo) {
+    const p = prods.find((x) => x.product_id === String(id))!;
+    await applyAutomatic(String(id), p.content_hash, { product }, "gc-demo000000", 0.8);
+  }
+  await commitVersion(demo.map(([id]) => String(id)), "classifier", "Automatic classification (demo)");
+  await correct([{ target_type: "product", target_id: "910006", field: "revenue_group", value: "standard_gift", note: "Demo correction" }], "demo-seed", "correct");
+  await query("insert into gift_catalog_imports (run, items, classified, details_saved, rejected, version) values ('weekly-demo', 6, 6, 0, 0, 1)");
+  log("demo: gift catalog");
 }

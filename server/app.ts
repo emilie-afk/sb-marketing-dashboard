@@ -12,6 +12,9 @@ import { registerReports, storeAttachment } from "./routes/reports";
 import { registerSettings } from "./routes/settings";
 import { registerPlanning } from "./routes/planning";
 import { registerReview } from "./routes/review";
+import { registerGiftCatalog } from "./routes/giftCatalog";
+import { handleGiftFeed } from "./giftCatalog/feed";
+import { handleGiftImport } from "./giftCatalog/imports";
 import { handleReviewIntake } from "./review";
 import { isPlanningOwner } from "./planning";
 import { clientFromRequest, assertClientMay } from "./automation";
@@ -30,6 +33,7 @@ export function createApp() {
   registerSettings(r);
   registerPlanning(r);
   registerReview(r);
+  registerGiftCatalog(r);
 
   return async function handle(req: Request): Promise<Response> {
     const url = new URL(req.url);
@@ -42,6 +46,10 @@ export function createApp() {
       if (path === "/pull-check" && req.method === "POST") return await pullCheck(req);
       // Slack review scanner: its own secret only (no session, no automation token); submit batches, read its checkpoint.
       if (path.startsWith("/review-intake/")) return await handleReviewIntake(req, path);
+      // Gift classification feed for Plant Revenue Breakdown and Gross Profit: per-app feed secret only (no session).
+      if (path.startsWith("/gift-classification/")) return await handleGiftFeed(req, path);
+      // Weekly classification run: imports catalog details and classifications with its own credential (no session).
+      if (path === "/gift-catalog/import" || path === "/gift-catalog/import/status") return await handleGiftImport(req, path);
       let m = /^\/submissions\/([A-Za-z0-9_.:-]{3,120})\/attachments$/.exec(path);
       if (m && req.method === "POST") return await submissionAttachment(req, m[1]);
 
