@@ -340,6 +340,10 @@ describe("products and vendors", () => {
     ] } });
     const r = await call("viewer", "GET", `/business/sb/vendors?start=${week.start}&end=${week.end}&compare=none`);
     expect(r.body.scopeLabel).toBe("Covers Online store only");
+    // The sales source named is the one that sent these rows (here a scheduled submission), not Plant Revenue Breakdown.
+    const sales = (await call("viewer", "GET", `/business/sb/sales?start=${week.start}&end=${week.end}&compare=none`)).body;
+    expect(sales.salesSource.id).not.toBe("pull.plant_breakdown");
+    expect(sales.salesSource.id).toMatch(/^submission\./);
     expect(r.body.vendors).toHaveLength(1);
     const v = r.body.vendors[0];
     expect(v.revenue.value).toBe(150);
