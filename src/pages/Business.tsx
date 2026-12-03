@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useApi, Async, Section, Tabs, range, money, fmt, api, Drawer, Unavailable, BUSINESS_NAMES, when } from "../lib";
-import { MetricTile, TrendPanel, AdvertisingBlock, ScorecardAdTotals, PromotionList, WorkBlock, ProductsBlock, VendorTable, PeriodBar, ActivityList, SourceLine, VendorDetail } from "../components";
+import { MetricTile, TrendPanel, AdvertisingBlock, ScorecardAdTotals, PromotionList, WorkBlock, ProductsBlock, VendorTable, PeriodBar, ActivityList, SourceLine, VendorDetail, ItemTypes, downloadSalesCsv } from "../components";
 import { periodQuery } from "./Overview";
 import { GiftLinkEditor, PromotionForm } from "./GiftCalendar";
 import { ListingReviews } from "./ListingReviews";
@@ -65,7 +65,11 @@ function Sales({ id, period, setPeriod }: { id: string; period: Period; setPerio
       <Bar d={d} setPeriod={setPeriod} />
       {!d.products.length ? <div className="state">No product-level sales for {range(d.requested ?? d.period)}. {id === "p2s" ? "P2S sales figures (Etsy and KDP) appear in the Summary tab." : ""}</div> : <>
         {d.exact === false && d.nearestNote && <div className="state warn" style={{ marginBottom: 8 }}>{d.nearestNote}</div>}
-        <SourceLine sources={[d.salesSource]} period={d.period} what="Sales report for" />
+        <div className="toolbar"><SourceLine sources={[d.salesSource]} period={d.period} what="Sales report for" />
+          <button className="btn" onClick={() => downloadSalesCsv(d, id)}>Download CSV report</button></div>
+        <Section title={id === "p2s" ? "Item types" : "Categories"} sub={`Share of revenue, ${range(d.period)}. Select a type to see its products.`}>
+          <ItemTypes products={d.products} hasComparison={!!d.comparison} />
+        </Section>
         <Section title="Best sellers" sub={`${d.scopeLabel}. ${range(d.period)}${d.exact === false ? " (nearest saved report)" : ""}.`}>
           <ProductTable rows={d.revenueLeaders} />
         </Section>
@@ -74,7 +78,6 @@ function Sales({ id, period, setPeriod }: { id: string; period: Period; setPerio
           <Section title="Growing"><ProductTable rows={d.growing} /></Section>
           <Section title="Declining"><ProductTable rows={d.declining} /></Section>
         </div>
-        <Section title="Categories"><CategoryTable products={d.products} /></Section>
       </>}
     </>)}</Async>;
 }
@@ -89,12 +92,6 @@ function ProductTable({ rows, empty }: { rows: any[]; empty?: string }) {
   </table></div>;
 }
 
-function CategoryTable({ products }: { products: any[] }) {
-  const by = new Map<string, { rev: number; units: number; n: number }>();
-  for (const p of products) { const k = p.category ?? "Uncategorized"; const c = by.get(k) ?? { rev: 0, units: 0, n: 0 }; c.rev += p.revenue ?? 0; c.units += p.units ?? 0; c.n++; by.set(k, c); }
-  return <div className="table-wrap"><table><thead><tr><th>Category</th><th className="n">Products</th><th className="n">Revenue</th><th className="n">Units</th></tr></thead>
-    <tbody>{[...by].sort((a, b) => b[1].rev - a[1].rev).map(([k, c]) => <tr key={k}><td>{k}</td><td className="n">{c.n}</td><td className="n">{money(c.rev)}</td><td className="n">{c.units}</td></tr>)}</tbody></table></div>;
-}
 
 function Vendors({ period, setPeriod, vendorId }: { period: Period; setPeriod: (p: Period) => void; vendorId?: string }) {
   const [f, setF] = useState({ channel: "", category: "" });

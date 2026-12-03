@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { fmt, ChangeText, range, BUSINESS_NAMES, PLATFORM_NAMES, money, when } from "./lib";
 import type { Unit } from "../shared/metrics";
 import { COMPARISON_LABELS } from "../shared/dates";
@@ -317,4 +317,161 @@ export function VendorDetail({ v }: { v: any }) {
             <tbody>{v.products.map((r: any) => <tr key={r.product_id}><td>{r.title}</td><td>{r.category}</td><td className="n">{money(r.revenue)}</td><td className="n">{r.units}</td>
               <td className="n">{fmt(r.grossProfit, "currency")}</td><td className="n">{fmt(r.margin, "percent")}</td><td className={`n ${r.change.sentiment}`}>{r.isNew ? "New" : r.change.absolute === null ? "N/A" : `${r.change.absolute >= 0 ? "+" : "-"}${money(Math.abs(r.change.absolute))}`}</td></tr>)}</tbody></table></div>
   </>);
+}
+
+// ---------- Item types (product categories): share of revenue, details, CSV report ----------
+const SLICE_COLORS = ["#1f6f5c", "#d08c34", "#5b7fbf", "#b4547a", "#7a9b3a", "#8a63b8", "#3e9fb1", "#c4673d", "#6b7f78", "#a8a23a"];
+const OTHER_COLOR = "#b9c2be";
+const known = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+/** Revenue the product had in the comparison period, from its change; null when there is no comparison data. */
+const priorRevenue = (p: any): number | null => !known(p.revenue) || !known(p.change?.absolute) ? null : p.revenue - p.change.absolute;
+/** A summed figure: the known part, how many parts were missing, and its state (never a missing part counted as zero). */
+type Sum = { value: number | null; missing: number; state: "value" | "incomplete" | "missing" };
+const sumOf = (vals: unknown[]): Sum => {
+  const k = vals.filter(known), missing = vals.length - k.length;
+  return { value: k.length ? k.reduce((a, b) => a + b, 0) : null, missing, state: !k.length && vals.length ? "missing" : missing ? "incomplete" : "value" };
+};
+/**
+ * Products grouped by item type (category), largest first; products without one are "Uncategorized".
+ * Missing figures stay missing: a total with some missing parts is incomplete, one with no known part is missing.
+ * Revenue keeps its sign (refunds can make a type negative); shares are of the net known total.
+ */
+export function itemTypeGroups(products: any[]) {
+  const by = new Map<string, any[]>();
+  for (const p of products) { const name = p.category || "Uncategorized"; by.set(name, [...(by.get(name) ?? []), p]); }
+  const groups = [...by].map(([name, ps]) => {
+    const revenue = sumOf(ps.map((p) => p.revenue)), units = sumOf(ps.map((p) => p.units)), orders = sumOf(ps.map((p) => p.orders));
+    // The comparison total needs every product's earlier revenue (a new product had none).
+    const priors = ps.map((p) => (p.isNew ? 0 : priorRevenue(p)));
+    const prior = priors.every(known) ? (priors as number[]).reduce((a, b) => a + b, 0) : null;
+    return { name, revenue, units, orders, prior, products: [...ps].sort((a, b) => (known(b.revenue) ? b.revenue : -Infinity) - (known(a.revenue) ? a.revenue : -Infinity)) };
+  });
+  const total = sumOf(groups.flatMap((g) => g.products.map((p: any) => p.revenue)));
+  const hasNegative = groups.some((g) => (g.revenue.value ?? 0) < 0) || products.some((p) => known(p.revenue) && p.revenue < 0);
+  const shareOf = (v: number | null) => (v === null || !total.value || total.value <= 0 ? null : v / total.value);
+  return { total, hasNegative,
+    groups: groups.sort((a, b) => (b.revenue.value ?? -Infinity) - (a.revenue.value ?? -Infinity) || a.name.localeCompare(b.name))
+      .map((g) => ({ ...g, share: shareOf(g.revenue.value) })) };
+}
+const pct = (v: number | null) => v === null ? "—" : `${(v * 100).toFixed(v !== 0 && Math.abs(v) < 0.001 ? 2 : 1)}%`;
+const signedMoney = (v: number) => `${v < 0 ? "-" : ""}${money(Math.abs(v))}`;
+const sumText = (s: Sum, f: (v: number) => string) => s.state === "missing" ? "Missing" : s.state === "incomplete" ? `${f(s.value!)} (incomplete)` : f(s.value!);
+const sumTitle = (s: Sum, what: string) => s.missing ? `${s.missing} product${s.missing === 1 ? "" : "s"} with ${what} missing` : undefined;
+const changeText = (cur: number | null, prior: number | null) => cur === null || prior === null ? "No comparison" : prior === 0 ? (cur !== 0 ? "New" : "No change")
+  : `${cur - prior >= 0 ? "+" : "-"}${money(Math.abs(cur - prior))} (${cur - prior >= 0 ? "+" : ""}${(((cur - prior) / Math.abs(prior)) * 100).toFixed(0)}%)`;
+const colorOf = (name: string, i: number) => (name === "Uncategorized" ? OTHER_COLOR : SLICE_COLORS[i % SLICE_COLORS.length]);
+
+function Pie({ groups }: { groups: { name: string; share: number | null; revenue: Sum }[] }) {
+  const R = 80, r = 46, C = 90;
+  let a = -Math.PI / 2;
+  const slices = groups.map((g, i) => ({ ...g, i })).filter((g) => (g.share ?? 0) > 0);
+  if (!slices.length) return null;
+  return <svg className="pie" viewBox="0 0 180 180" role="img" aria-label="Share of revenue by item type" width={180} height={180}>
+    {slices.length === 1 ? <circle cx={C} cy={C} r={(R + r) / 2} fill="none" stroke={colorOf(slices[0].name, slices[0].i)} strokeWidth={R - r}><title>{`${slices[0].name}: 100%`}</title></circle>
+      : slices.map((g) => {
+        const a2 = a + g.share! * 2 * Math.PI, big = a2 - a > Math.PI ? 1 : 0;
+        const p = (ang: number, rad: number) => `${C + rad * Math.cos(ang)},${C + rad * Math.sin(ang)}`;
+        const d = `M${p(a, R)} A${R},${R} 0 ${big} 1 ${p(a2, R)} L${p(a2, r)} A${r},${r} 0 ${big} 0 ${p(a, r)} Z`;
+        a = a2;
+        return <path key={g.name} d={d} fill={colorOf(g.name, g.i)} stroke="var(--panel, #fff)" strokeWidth={1}><title>{`${g.name}: ${pct(g.share)} (${money(g.revenue.value!)})`}</title></path>;
+      })}
+  </svg>;
+}
+
+/** Signed horizontal bars, used instead of the pie when refunds make some revenue negative (a pie can't show those). */
+function SignedBars({ groups }: { groups: { name: string; revenue: Sum }[] }) {
+  const rows = groups.map((g, i) => ({ ...g, i })).filter((g) => g.revenue.value !== null);
+  const max = Math.max(...rows.map((g) => Math.abs(g.revenue.value!)), 1);
+  const W = 180, mid = W / 2, rowH = 16, H = rows.length * rowH + 4;
+  return <svg className="signed-bars" viewBox={`0 0 ${W} ${H}`} width={W} height={H} role="img" aria-label="Net revenue by item type, including refunds (bars, because negative values can't be shown as pie slices)">
+    <line x1={mid} x2={mid} y1={0} y2={H} stroke="var(--line)" />
+    {rows.map((g, k) => { const w = (Math.abs(g.revenue.value!) / max) * (mid - 2), neg = g.revenue.value! < 0;
+      return <rect key={g.name} x={neg ? mid - w : mid} y={2 + k * rowH} width={Math.max(w, 1)} height={rowH - 4} fill={neg ? "var(--bad)" : colorOf(g.name, g.i)}>
+        <title>{`${g.name}: ${signedMoney(g.revenue.value!)}`}</title></rect>; })}
+  </svg>;
+}
+
+/** Share of revenue by item type with a chart; each type opens to the products in it. */
+export function ItemTypes({ products, hasComparison }: { products: any[]; hasComparison: boolean }) {
+  const { total, groups, hasNegative } = itemTypeGroups(products);
+  const [open, setOpen] = useState<string | null>(null);
+  if (!groups.length) return <div className="state">No products.</div>;
+  return <div className="item-types">
+    <div className="item-types-chart">
+      {hasNegative ? <><SignedBars groups={groups} /><div className="sub">Net revenue by type, refunds included. Shown as bars: a pie can't show negative values.</div></> : <Pie groups={groups} />}
+      <div className="sub" title={sumTitle(total, "revenue")}>Total {sumText(total, signedMoney)}</div>
+      {total.state === "incomplete" && <div className="sub">Shares use known revenue only.</div>}
+    </div>
+    <div className="table-wrap"><table>
+      <thead><tr><th>Item type</th><th className="n">{hasNegative ? "Share of net revenue" : "Share"}</th><th className="n">Revenue</th><th className="n">Units</th><th className="n">Products</th>{hasComparison && <th className="n">Change</th>}</tr></thead>
+      <tbody>{groups.map((g, i) => <Fragment key={g.name}>
+        <tr className="clickable" onClick={() => setOpen(open === g.name ? null : g.name)} aria-expanded={open === g.name}>
+          <td><span className="swatch" style={{ background: colorOf(g.name, i) }} /> {open === g.name ? "▾" : "▸"} {g.name}</td>
+          <td className="n">{pct(g.share)}</td>
+          <td className={`n ${(g.revenue.value ?? 0) < 0 ? "bad" : ""}`} title={sumTitle(g.revenue, "revenue")}>{sumText(g.revenue, signedMoney)}</td>
+          <td className="n" title={sumTitle(g.units, "units")}>{sumText(g.units, String)}</td>
+          <td className="n">{g.products.filter((p: any) => !p.dropped).length}</td>{hasComparison && <td className="n">{changeText(g.revenue.state === "value" ? g.revenue.value : null, g.prior)}</td>}
+        </tr>
+        {open === g.name && g.products.map((p: any) => <tr key={`${g.name}-${p.product_id}`} className="sub-row">
+          <td style={{ paddingLeft: 32 }}>{p.url ? <a href={p.url} target="_blank" rel="noreferrer">{p.title}</a> : p.title}</td>
+          <td className="n">{known(p.revenue) && g.revenue.value ? pct(p.revenue / g.revenue.value) : "—"}<span className="sub"> of type</span></td>
+          <td className={`n ${known(p.revenue) && p.revenue < 0 ? "bad" : ""}`}>{known(p.revenue) ? signedMoney(p.revenue) : "Missing"}</td><td className="n">{known(p.units) ? p.units : "Missing"}</td><td className="n" />
+          {hasComparison && <td className="n">{p.dropped ? "No sales this period" : p.isNew ? "New" : changeText(known(p.revenue) ? p.revenue : null, priorRevenue(p))}</td>}
+        </tr>)}
+      </Fragment>)}</tbody>
+    </table></div>
+  </div>;
+}
+
+/** A CSV cell. Text bound for a spreadsheet that starts like a formula (= + - @, tab, CR) is prefixed with ' so it stays text. */
+const csvCell = (v: unknown, text = false) => {
+  let s = v === null || v === undefined ? "" : String(v);
+  if (text && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+const num2 = (v: number | null | undefined) => !known(v) ? "" : (Math.round(v * 100) / 100).toFixed(2);
+const CSV_HEAD = ["report_generated_at", "business", "period_start", "period_end", "comparison_start", "comparison_end", "row_type", "item_type", "rank",
+  "product", "listing_url", "revenue", "share_of_total_pct", "share_of_item_type_pct", "units", "orders", "previous_revenue", "change", "change_pct", "trend", "best_seller", "data_note"];
+/** Columns that hold free text (titles, names, links): protected against formula interpretation. Numbers are left as numbers. */
+const CSV_TEXT = new Set(["business", "item_type", "product", "listing_url", "trend", "best_seller", "data_note"]);
+/** CSV report of a Sales view: one row per item type, then one per product, with dates, shares, ranks and trend. Missing figures stay blank and are named in data_note. */
+export function salesCsv(d: any, business: string, generatedAt = new Date().toISOString()) {
+  const { total, groups } = itemTypeGroups(d.products);
+  const base = [generatedAt, business, d.period?.start, d.period?.end, d.comparison?.start ?? "", d.comparison?.end ?? ""];
+  const trend = (cur: number | null, prior: number | null, p?: any) => p?.dropped ? "No sales this period" : p?.isNew ? "New"
+    : cur === null || prior === null ? "No comparison" : prior === 0 && cur !== 0 ? "New" : cur > prior ? "Growing" : cur < prior ? "Declining" : "Steady";
+  const noteOf = (parts: [Sum | unknown, string][]) => parts.map(([v, what]) => {
+    if (v && typeof v === "object" && "state" in (v as Sum)) { const s = v as Sum; return s.state === "missing" ? `${what} missing` : s.state === "incomplete" ? `${what} incomplete (${s.missing} missing)` : ""; }
+    return known(v) ? "" : `${what} missing`;
+  }).filter(Boolean).join("; ");
+  const pctOf = (v: number | null, of: number | null) => v === null || !of || of <= 0 ? "" : num2((v / of) * 100);
+  // Within a type the signed share stays meaningful while the type's net is not zero (a refund-only type: each refund's part).
+  const pctOfType = (v: number | null, of: number | null) => v === null || !of ? "" : num2((v / of) * 100);
+  const rows: unknown[][] = [];
+  groups.forEach((g, i) => {
+    const cur = g.revenue.state === "value" ? g.revenue.value : null;
+    rows.push([...base, "item_type", g.name, i + 1, "", "", num2(g.revenue.value), pctOf(g.revenue.value, total.value), g.revenue.value === null ? "" : "100.00",
+      g.units.value ?? "", g.orders.value ?? "", num2(g.prior), cur === null || g.prior === null ? "" : num2(cur - g.prior),
+      cur === null || !g.prior ? "" : num2(((cur - g.prior) / Math.abs(g.prior)) * 100), trend(cur, g.prior), "",
+      noteOf([[g.revenue, "revenue"], [g.units, "units"], [g.orders, "orders"]])]);
+  });
+  const ranked = [...d.products].sort((a, b) => (known(b.revenue) ? b.revenue : -Infinity) - (known(a.revenue) ? a.revenue : -Infinity));
+  let rank = 0;
+  for (const p of ranked) {
+    const g = groups.find((x) => x.name === (p.category || "Uncategorized"))!;
+    const cur = known(p.revenue) ? p.revenue : null;
+    const prior = p.isNew ? 0 : priorRevenue(p);
+    const r = !p.dropped && cur !== null ? ++rank : "";
+    rows.push([...base, "product", g.name, r, p.title, p.url ?? "", num2(cur), pctOf(cur, total.value), pctOfType(cur, g.revenue.value),
+      known(p.units) ? p.units : "", known(p.orders) ? p.orders : "", num2(prior), cur === null || prior === null ? "" : num2(cur - prior),
+      cur === null || !prior ? "" : num2(((cur - prior) / Math.abs(prior)) * 100), trend(cur, prior, p),
+      typeof r === "number" && r <= 10 && cur !== null && cur > 0 ? "Top 10" : "", noteOf([[p.revenue, "revenue"], [p.units, "units"], [p.orders, "orders"]])]);
+  }
+  return [CSV_HEAD, ...rows].map((row) => row.map((v, i) => csvCell(v, CSV_TEXT.has(CSV_HEAD[i]))).join(",")).join("\r\n") + "\r\n";
+}
+export function downloadSalesCsv(d: any, business: string) {
+  const blob = new Blob(["﻿" + salesCsv(d, business)], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = `${business}-sales-${d.period.start}_${d.period.end}.csv`;
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }

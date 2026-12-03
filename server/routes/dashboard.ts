@@ -361,8 +361,10 @@ export async function productsAndVendors(b: string, requested: DateRange, compar
   const cmp = compare ? comparisonPeriod(range, compare) : null;
   const load = async (r: DateRange) => query<any>(
     `select o.product_id, p.title, p.category, p.genus, p.url, v.id as vendor_id, v.name as vendor, o.channel_scope,
-            o.revenue::float8 revenue, o.units::float8 units, o.orders::float8 orders, o.gross_profit::float8 gross_profit, o.cost_state, o.completeness
+            o.revenue::float8 revenue, o.units::float8 units, o.orders::float8 orders, o.gross_profit::float8 gross_profit, o.cost_state, o.completeness,
+            ir.source_id
        from product_observations o join products p on p.id = o.product_id left join vendors v on v.id = p.vendor_id
+       join import_runs ir on ir.id = o.import_run_id
       where o.status = 'active' and o.business_id = $1 and o.period_start = $2 and o.period_end = $3
         and ($4::text is null or o.channel_scope = $4) and ($5::text is null or v.id::text = $5) and ($6::text is null or p.category = $6)`,
     [b, r.start, r.end, filters.channel ?? null, filters.vendor ?? null, filters.category ?? null]);
@@ -429,10 +431,11 @@ export async function productsAndVendors(b: string, requested: DateRange, compar
   const moved = products.filter((p) => p.change.absolute !== null && !p.isNew);
   const channels = [...new Set(cur.map((r) => r.channel_scope))];
   return {
-    // Where each part comes from and its dates: sales from Plant Revenue Breakdown, profit from Gross Profit.
-    salesSource: await sourceRef(PB_SOURCE_ID),
+    // Where each part comes from and its dates: sales from the source that sent the rows shown (Plant Revenue Breakdown
+    // for Succulents Box, the Etsy sales submission for P2S), profit from Gross Profit.
+    salesSource: (await sourceRefs([...new Set(cur.map((r) => r.source_id))]))[0] ?? await sourceRef(PB_SOURCE_ID),
     vendorProfit: { covered: vp.covered, gaps: vp.gaps, note: vp.note, range: requested, salesRange: range, datesNote: profitDatesNote, withheld: unsupported.length > 0,
-      salesSource: await sourceRef(PB_SOURCE_ID), profitSource: await sourceRef(GP_SOURCE_ID),
+      salesSource: (await sourceRefs([...new Set(cur.map((r) => r.source_id))]))[0] ?? await sourceRef(PB_SOURCE_ID), profitSource: await sourceRef(GP_SOURCE_ID),
       scopeNote: vp.covered && channels.some((c) => c !== "channel:shopify_report")
         ? `Gross profit covers Shopify store sales only; revenue here also includes ${channels.filter((c) => c !== "channel:shopify_report").map((c) => c.replace(/^channel:/, "")).join(", ")}.` : null },
     period: range, requested, exact: !nearest, nearestNote: nearest?.note ?? null, comparison: cmp, scopeLabel: rankingScopeLabel(channels), channels,
