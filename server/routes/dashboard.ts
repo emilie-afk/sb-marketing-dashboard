@@ -251,6 +251,24 @@ export async function advertising(b: string | null, range: DateRange, includeZer
     if (m.coverage.status === "supported" && (m.coverage.granularity === "month" || m.coverage.granularity === "day") && m.value.value !== null) {
       g.monthSpend = { ...m.value, note: m.coverage.granularity === "month" ? "Month total from the EOS scorecard" : m.value.note };
       g.monthSpendPeriods = m.coverage.periods.map((p) => ({ start: p.start, end: p.end }));
+    } else if (m.value.value !== null && m.coverage.status !== "unsupported") {
+      // Weeks with no campaign results: the platform's own weekly spend (weekly report, or the EOS scorecard's week
+      // columns) fills them. Used only when it covers every day the campaigns cover, plus more, so no campaign spend
+      // is dropped. CPA and ROAS then stay on the campaign weeks (see below).
+      const campDays = new Set<string>(g.campaigns.flatMap((c: any) => c.periods.flatMap((p: DateRange) => eachDay(p))));
+      // Only usable spend counts as covered: a stored row whose figure is missing or incomplete (or a period the source
+      // marked partial/provisional) never stands in for known campaign spend. A reported zero is a known figure.
+      const usable = m.coverage.periods.filter((p) => p.known !== false && (!p.completeness || p.completeness === "complete"));
+      const platDays = new Set(usable.flatMap((p) => eachDay({ start: p.start, end: p.end })));
+      // Every contributing figure must be usable. The total may still be incomplete because other selected dates have no
+      // report: that label is kept and those dates are listed as gaps.
+      if (usable.length === m.coverage.periods.length
+        && [...campDays].every((d) => platDays.has(d)) && platDays.size > campDays.size) {
+        const fill = "Includes weeks without campaign results, from the platform's weekly spend";
+        g.monthSpend = { ...m.value, note: m.value.note ? `${m.value.note}. ${fill}` : fill };
+        g.monthSpendPeriods = m.coverage.periods.map((p) => ({ start: p.start, end: p.end }));
+        g.purchasesFromCampaigns = true;
+      }
     }
   }
   return [...groups.values()].map((g) => {
@@ -261,13 +279,19 @@ export async function advertising(b: string | null, range: DateRange, includeZer
     // CPA and ROAS need purchases for the same days as the spend: with a month total but campaign weeks left out,
     // they are withheld rather than mixing a full month of spend with part of its purchases.
     const sameDays = !g.monthSpend || campSpend.state === "value";
-    const totals = !sameDays
+    const fromCampaigns = !!g.purchasesFromCampaigns;
+    const totals = fromCampaigns
+      // Spend covers more weeks than the campaign results: CPA and ROAS use the campaign weeks' own spend and purchases.
+      ? events.size === 1 && !g.campaigns.some((c: any) => c.mixed)
+        ? { spend, cpa: purchaseCpa(campSpend, sumFigs(g.campaigns.map((c: any) => c._acq))), roas: ratio(sumFigs(g.campaigns.map((c: any) => c._val)), campSpend) }
+        : { spend, cpa: missing("Campaigns use different acquisition events or attribution"), roas: missing("Campaigns use different attribution") }
+      : !sameDays
       ? { spend, cpa: missing("Purchases are reported by week; a week running past this period is not included"), roas: missing("Purchases are reported by week; a week running past this period is not included") }
       : events.size === 1 && !g.campaigns.some((c: any) => c.mixed)
       ? { spend, cpa: purchaseCpa(spend, sumFigs(g.campaigns.map((c: any) => c._acq))), roas: ratio(sumFigs(g.campaigns.map((c: any) => c._val)), spend) }
       : { spend, cpa: missing("Campaigns use different acquisition events or attribution"), roas: missing("Campaigns use different attribution") };
     const spendPeriods: DateRange[] = g.monthSpendPeriods ?? [];
-    delete g.monthSpend; delete g.monthSpendPeriods;
+    delete g.monthSpend; delete g.monthSpendPeriods; delete g.purchasesFromCampaigns;
     g.campaigns.forEach((c: any) => { delete c._acq; delete c._val; delete c.mixed; });
     const weeks = [...new Map(g.campaigns.flatMap((c: any) => c.periods).map((p: any) => [p.start + p.end, p])).values()].sort((a: any, b: any) => (a.start < b.start ? -1 : 1)) as DateRange[];
     g.campaigns.forEach((c: any) => { delete c.periods; });
