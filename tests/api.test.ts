@@ -509,6 +509,89 @@ describe("listing reviews", () => {
   });
 });
 
+describe("platform spend for weeks without campaign results", () => {
+  // June 2025: three Saturday–Friday weeks. Pinterest has its weekly spend for all three, campaign results for the last only.
+  const wk = (start: string, end: string) => ({ start, end });
+  const w1 = wk("2025-06-07", "2025-06-13"), w2 = wk("2025-06-14", "2025-06-20"), w3 = wk("2025-06-21", "2025-06-27");
+  it("fills spend from the platform's weekly figures and keeps CPA/ROAS on the campaign weeks", async () => {
+    for (const [i, [w, v]] of ([[w1, 50], [w2, 60]] as const).entries())
+      await submit({ ...envelope(`pin-${i}`, "sb", w), records: { observations: [{ metric: "ad_spend", scope: "platform:pinterest", value: v }] } });
+    await submit({ ...envelope("pin-2", "sb", w3), records: { observations: [{ metric: "ad_spend", scope: "platform:pinterest", value: 40 }],
+      campaigns: [{ platform: "pinterest", external_id: "pin-c1", name: "Pin test", spend: 40, acquisitions: 2, conversion_value: 160 }] } });
+    const all = { start: w1.start, end: w3.end };
+    const pin = (await call("viewer", "GET", `/business/sb/advertising?start=${all.start}&end=${all.end}`)).body.platforms.find((p: any) => p.platform === "pinterest");
+    expect(pin.totals.spend).toMatchObject({ state: "value", value: 150 });
+    expect(pin.totals.spend.note).toMatch(/weeks without campaign results/);
+    expect(pin.totals.cpa.value).toBe(20);                    // 40 / 2: the campaign week's own spend and purchases
+    expect(pin.totals.roas.value).toBe(4);                    // 160 / 40
+    expect(pin.coverage.spend).toEqual({ periods: [w1, w2, w3], gaps: [], complete: true });
+    expect(pin.coverage.purchases).toEqual({ periods: [w3], gaps: [{ start: w1.start, end: w2.end }], complete: false });
+    expect(pin.campaigns.map((c: any) => c.spend.value)).toEqual([40]);
+    // Only the campaign week selected: nothing to fill, the campaign figures are used as before.
+    const one = (await call("viewer", "GET", `/business/sb/advertising?start=${w3.start}&end=${w3.end}`)).body.platforms.find((p: any) => p.platform === "pinterest");
+    expect(one.totals.spend).toMatchObject({ state: "value", value: 40 });
+    expect(one.coverage.purchases).toEqual(one.coverage.spend);
+  });
+  it("never drops campaign spend: weekly figures missing a campaign week are not used", async () => {
+    await submit({ ...envelope("pin-3", "sb", wk("2025-06-28", "2025-07-04")), records: {
+      campaigns: [{ platform: "pinterest", external_id: "pin-c1", name: "Pin test", spend: 30, acquisitions: 1, conversion_value: 90 }] } });
+    const r = { start: "2025-06-14", end: "2025-07-04" };   // weekly spend for Jun 14–27, campaigns for Jun 21 – Jul 4
+    const pin = (await call("viewer", "GET", `/business/sb/advertising?start=${r.start}&end=${r.end}`)).body.platforms.find((p: any) => p.platform === "pinterest");
+    expect(pin.totals.spend).toMatchObject({ state: "value", value: 70 });   // campaign weeks only (40 + 30)
+    expect(pin.coverage.spend.periods).toEqual([w3, wk("2025-06-28", "2025-07-04")]);
+  });
+});
+
+describe("platform spend replacement needs usable spend for every campaign day", () => {
+  // August 2025: Saturday–Friday weeks. Each case uses its own platform so the rows don't mix.
+  const wk = (start: string, end: string) => ({ start, end });
+  const a1 = wk("2025-08-02", "2025-08-08"), a2 = wk("2025-08-09", "2025-08-15");
+  const range = { start: a1.start, end: a2.end };
+  const card = async (platform: string) =>
+    (await call("viewer", "GET", `/business/sb/advertising?start=${range.start}&end=${range.end}`)).body.platforms.find((p: any) => p.platform === platform);
+  const setup = async (platform: string, campWeekSpend: any) => {
+    // Campaign results for week 2 ($40); the platform's weekly spend for week 1 ($50) and, as given, for week 2.
+    await submit({ ...envelope(`${platform}-1`, "sb", a1), records: { observations: [{ metric: "ad_spend", scope: `platform:${platform}`, value: 50 }] } });
+    await submit({ ...envelope(`${platform}-2`, "sb", a2), records: { observations: [{ metric: "ad_spend", scope: `platform:${platform}`, ...campWeekSpend }],
+      campaigns: [{ platform, external_id: `${platform}-c`, name: `${platform} test`, spend: 40, acquisitions: 2, conversion_value: 120 }] } });
+  };
+  it("keeps the campaign spend when the platform's figure for a campaign week is missing", async () => {
+    await setup("tiktok", { state: "missing", value: null });
+    const c = await card("tiktok");
+    expect(c.totals.spend).toMatchObject({ value: 40 });               // not $50 with the known $40 dropped
+    expect(c.coverage.spend.periods).toEqual([a2]);
+    expect(c.totals.roas.value).toBe(3);
+  });
+  it("keeps the campaign spend when the platform's figure for a campaign week is incomplete", async () => {
+    await submit({ ...envelope("snap-1", "sb", a1), records: { observations: [{ metric: "ad_spend", scope: "platform:snapchat", value: 50 }] } });
+    await submit({ ...envelope("snap-2", "sb", a2), completeness: "incomplete", records: { observations: [{ metric: "ad_spend", scope: "platform:snapchat", value: 35 }],
+      campaigns: [{ platform: "snapchat", external_id: "snap-c", name: "snapchat test", spend: 40, acquisitions: 2, conversion_value: 120 }] } });
+    const c = await card("snapchat");
+    expect(c.totals.spend.value).toBe(40);
+    expect(c.coverage.spend.periods).toEqual([a2]);
+  });
+  it("selecting a whole month: complete platform weeks fill spend, other dates stay listed as gaps", async () => {
+    // September 2025: platform weeks Sep 13–19 ($17.26) and Sep 20–26 ($44.40); campaign results for Sep 20–26 only.
+    const s2 = wk("2025-09-13", "2025-09-19"), s3 = wk("2025-09-20", "2025-09-26");
+    await submit({ ...envelope("pin-s2", "sb", s2), records: { observations: [{ metric: "ad_spend", scope: "platform:amazon_test", value: 17.26 }] } });
+    await submit({ ...envelope("pin-s3", "sb", s3), records: { observations: [{ metric: "ad_spend", scope: "platform:amazon_test", value: 44.4 }],
+      campaigns: [{ platform: "amazon_test", external_id: "amz-c", name: "amazon test", spend: 44.4, acquisitions: 2, conversion_value: 88.8 }] } });
+    const c = (await call("viewer", "GET", "/business/sb/advertising?start=2025-09-01&end=2025-09-30")).body.platforms.find((p: any) => p.platform === "amazon_test");
+    expect(c.totals.spend.value).toBeCloseTo(61.66, 2);
+    expect(c.totals.spend.state).toBe("incomplete");                   // other September dates have no report
+    expect(c.totals.spend.note).toMatch(/weeks without campaign results/);
+    expect(c.coverage.spend).toEqual({ periods: [s2, s3], gaps: [{ start: "2025-09-01", end: "2025-09-12" }, { start: "2025-09-27", end: "2025-09-30" }], complete: false });
+    expect(c.coverage.purchases.periods).toEqual([s3]);
+    expect(c.totals.roas.value).toBe(2);                               // campaign week only: 88.8 / 44.4
+  });
+  it("counts a reported zero as covered", async () => {
+    await setup("reddit", { value: 0 });
+    const c = await card("reddit");
+    expect(c.totals.spend).toMatchObject({ state: "value", value: 50 });   // the platform's own weekly figures: 50 + 0
+    expect(c.coverage.spend.periods).toEqual([a1, a2]);
+  });
+});
+
 describe("tasks", () => {
   it("recurring occurrences keep their own status without duplicating the task", async () => {
     const t = await call("editor", "POST", "/tasks", { title: "Weekly social schedule", business_id: "sb", owner: "A", due_date: "2026-11-02", recurrence: "weekly:1" });
