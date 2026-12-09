@@ -592,6 +592,48 @@ describe("platform spend replacement needs usable spend for every campaign day",
   });
 });
 
+describe("platforms with spend but no campaign results", () => {
+  // February 2025: Saturday–Friday weeks with platform spend only, no campaign rows (like months before the weekly report).
+  const wk = (start: string, end: string) => ({ start, end });
+  const f1 = wk("2025-02-01", "2025-02-07"), f2 = wk("2025-02-08", "2025-02-14");
+  const get = async (start: string, end: string, zero = false) =>
+    (await call("viewer", "GET", `/business/sb/advertising?start=${start}&end=${end}${zero ? "&zero=1" : ""}`)).body.platforms;
+  it("shows the platform's own spend, with no campaigns, CPA or ROAS", async () => {
+    await submit({ ...envelope("quora-1", "sb", f1), records: { observations: [{ metric: "ad_spend", scope: "platform:quora", value: 25 }] } });
+    await submit({ ...envelope("quora-2", "sb", f2), records: { observations: [{ metric: "ad_spend", scope: "platform:quora", value: 35.5 }] } });
+    const q = (await get(f1.start, f2.end)).find((p: any) => p.platform === "quora");
+    expect(q.spendOnly).toBe(true);
+    expect(q.campaigns).toEqual([]);
+    expect(q.totals.spend).toMatchObject({ state: "value", value: 60.5 });
+    expect(q.totals.spend.note).toMatch(/no campaign results for this period/);
+    expect(q.totals.cpa).toMatchObject({ state: "missing", value: null });
+    expect(q.totals.roas).toMatchObject({ state: "missing", value: null });
+    expect(q.coverage.spend).toEqual({ periods: [f1, f2], gaps: [], complete: true });
+    expect(q.coverage.purchases).toBeNull();
+    // The whole month: the weeks are used and the other dates are listed as gaps.
+    const m = (await get("2025-02-01", "2025-02-28")).find((p: any) => p.platform === "quora");
+    expect(m.totals.spend).toMatchObject({ state: "incomplete", value: 60.5 });
+    expect(m.coverage.spend.gaps).toEqual([{ start: "2025-02-15", end: "2025-02-28" }]);
+  });
+  it("hides zero spend unless zero-spend results are asked for, and never shows a missing figure", async () => {
+    const f3 = wk("2025-02-15", "2025-02-21");
+    await submit({ ...envelope("bing-1", "sb", f3), records: { observations: [{ metric: "ad_spend", scope: "platform:bing", value: 0 }] } });
+    await submit({ ...envelope("yelp-1", "sb", f3), records: { observations: [{ metric: "ad_spend", scope: "platform:yelp", state: "missing", value: null }] } });
+    expect((await get(f3.start, f3.end)).map((p: any) => p.platform)).not.toContain("bing");
+    expect((await get(f3.start, f3.end, true)).find((p: any) => p.platform === "bing").totals.spend.value).toBe(0);
+    expect((await get(f3.start, f3.end, true)).map((p: any) => p.platform)).not.toContain("yelp");
+  });
+  it("leaves platforms with campaign results unchanged", async () => {
+    const f4 = wk("2025-02-22", "2025-02-28");
+    await submit({ ...envelope("quora-3", "sb", f4), records: { observations: [{ metric: "ad_spend", scope: "platform:quora", value: 20 }],
+      campaigns: [{ platform: "quora", external_id: "quora-c", name: "quora test", spend: 20, acquisitions: 1, conversion_value: 50 }] } });
+    const q = (await get(f4.start, f4.end)).find((p: any) => p.platform === "quora");
+    expect(q.spendOnly).toBeUndefined();
+    expect(q.campaigns.map((c: any) => c.spend.value)).toEqual([20]);
+    expect(q.totals.roas.value).toBe(2.5);
+  });
+});
+
 describe("tasks", () => {
   it("recurring occurrences keep their own status without duplicating the task", async () => {
     const t = await call("editor", "POST", "/tasks", { title: "Weekly social schedule", business_id: "sb", owner: "A", due_date: "2026-11-02", recurrence: "weekly:1" });
