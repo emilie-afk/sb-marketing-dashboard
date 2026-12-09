@@ -158,7 +158,11 @@ export function AdvertisingBlock({ platforms, showBusiness = true }: { platforms
                 <AdCoverage c={p.coverage} />
               </div>))}
           </div>
-          {ps.map((p) => (
+          {ps.filter((p) => p.spendOnly).length > 0 && (
+            <p className="sub" style={{ margin: "0 0 10px" }}>
+              {ps.filter((p) => p.spendOnly).map((p) => PLATFORM_NAMES[p.platform] ?? p.platform).join(", ")}: spend only, from the platform's own totals. No campaign results were sent for this period, so there is no campaign list, CPA or ROAS.
+            </p>)}
+          {ps.filter((p) => !p.spendOnly).map((p) => (
             <details key={p.platform} open={!showBusiness}>
               <summary>{PLATFORM_NAMES[p.platform] ?? p.platform}: {p.campaigns.length} campaign{p.campaigns.length === 1 ? "" : "s"}</summary>
               {p.reportedPeriods?.length > 1 && <p className="sub" style={{ margin: "4px 0 0" }}>Added up from weekly results: {p.reportedPeriods.map((r: any) => range(r)).join(", ")}. Budget/day is the latest reported.</p>}

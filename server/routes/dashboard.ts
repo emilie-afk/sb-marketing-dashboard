@@ -271,7 +271,36 @@ export async function advertising(b: string | null, range: DateRange, includeZer
       }
     }
   }
-  return [...groups.values()].map((g) => {
+  // Platforms with spend but no campaign results in the range (for example months before the weekly report run sent
+  // campaigns): the platform's own spend totals (EOS scorecard week and month columns, or the weekly report's totals)
+  // are shown on their own, with no campaign list, CPA or ROAS.
+  const scopes = await query<{ business_id: string; scope_key: string }>(
+    `select distinct business_id, scope_key from observations
+      where status = 'active' and metric_key = 'ad_spend' and scope_key like 'platform:%'
+        and ($1::text is null or business_id = $1) and period_end >= $2 and period_start <= $3
+      order by business_id, scope_key`, [b, range.start, range.end]);
+  for (const s of scopes) {
+    const platform = s.scope_key.slice("platform:".length);
+    const key = `${s.business_id}|${platform}`;
+    if (groups.has(key)) continue;
+    const m = await metricValue(s.business_id, "ad_spend", s.scope_key, range);
+    if (m.coverage.status === "unsupported" || m.value.value === null) continue;
+    if (!includeZero && m.value.value === 0) continue;
+    const fromEos = (m.sourceIds ?? []).length > 0 && (m.sourceIds ?? []).every((id) => id === "sheet.eos_scorecard");
+    const fill = `Platform spend ${fromEos ? "from the EOS scorecard" : "totals"}; no campaign results for this period`;
+    groups.set(key, { business: s.business_id, platform, campaigns: [], spendOnly: true,
+      monthSpend: { ...m.value, note: m.value.note ? `${m.value.note}. ${fill}` : fill },
+      monthSpendPeriods: m.coverage.periods.map((p) => ({ start: p.start, end: p.end })) });
+  }
+  return [...groups.values()].sort((x, y) => x.business.localeCompare(y.business) || x.platform.localeCompare(y.platform)).map((g) => {
+    if (g.spendOnly) {
+      const spendPeriods: DateRange[] = g.monthSpendPeriods;
+      const none = missing("No campaign results for this period");
+      const out = { business: g.business, platform: g.platform, campaigns: [], spendOnly: true,
+        totals: { spend: g.monthSpend as Fig, cpa: none, roas: none }, period: range, reportedPeriods: [] as DateRange[],
+        coverage: { spend: includedAndGaps(range, spendPeriods), purchases: null } };
+      return out;
+    }
     // Platform totals only when every campaign shares the same acquisition event and attribution.
     const events = new Set(g.campaigns.map((c: any) => `${c.acquisitionEvent}|${c.attribution ?? ""}`));
     const campSpend = sumFigs(g.campaigns.map((c: any) => c.spend));
