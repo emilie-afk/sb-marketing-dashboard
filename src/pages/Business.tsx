@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useApi, Async, Section, Tabs, range, money, fmt, api, Drawer, Unavailable, BUSINESS_NAMES, when } from "../lib";
+import { useApi, Async, Section, Tabs, range, money, fmt, api, Drawer, Unavailable, BUSINESS_NAMES, when, PAUSED_BUSINESSES } from "../lib";
 import { MetricTile, TrendPanel, AdvertisingBlock, ScorecardAdTotals, PromotionList, WorkBlock, ProductsBlock, VendorTable, PeriodBar, ActivityList, SourceLine, VendorDetail, ItemTypes, downloadSalesCsv } from "../components";
 import { periodQuery } from "./Overview";
 import { GiftLinkEditor, PromotionForm } from "./GiftCalendar";
@@ -20,6 +20,7 @@ export function Business({ id, tab, period, setPeriod, role }: { id: string; tab
   return (
     <div>
       <h2 style={{ fontSize: 24, marginBottom: 8 }}>{BUSINESS_NAMES[id]}</h2>
+      {PAUSED_BUSINESSES.has(id) && <div className="notice">{BUSINESS_NAMES[id]} is on pause. It is hidden from the navigation and the overview; its data is kept.</div>}
       <Tabs tabs={TABS[id]} value={t} onChange={go} />
       {t === "summary" && <Summary id={id} period={period} setPeriod={setPeriod} />}
       {(t === "sales") && <Sales id={id} period={period} setPeriod={setPeriod} />}

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, useApi, when } from "./lib";
+import { api, useApi, when, PAUSED_BUSINESSES } from "./lib";
 import { Overview } from "./pages/Overview";
 import { Business } from "./pages/Business";
 import { CalendarPage } from "./pages/Calendar";
@@ -58,7 +58,7 @@ export function App() {
         </div>
       </header>
       <nav className="nav" aria-label="Main">
-        {NAV.map(([k, l]) => <a key={k} href={`#/${k}`} className={(section ?? "") === k ? "active" : ""} aria-current={(section ?? "") === k ? "page" : undefined}>{l}</a>)}
+        {NAV.filter(([k]) => !PAUSED_BUSINESSES.has(k)).map(([k, l]) => <a key={k} href={`#/${k}`} className={(section ?? "") === k ? "active" : ""} aria-current={(section ?? "") === k ? "page" : undefined}>{l}</a>)}
       </nav>
       {me.data.demo && <div className="demo-banner" role="note">Synthetic demo data. These figures are invented for local review and are not live results.</div>}
       {page}

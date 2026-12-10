@@ -1,4 +1,4 @@
-import { useApi, Async, Section, range, money, BUSINESS_NAMES } from "../lib";
+import { useApi, Async, Section, range, money, BUSINESS_NAMES, PAUSED_BUSINESSES } from "../lib";
 import { BusinessPanel, TrendPanel, AdvertisingBlock, PromotionList, WorkBlock, ProductsBlock, PeriodBar } from "../components";
 import type { Period } from "../App";
 
@@ -15,7 +15,7 @@ export function Overview({ period, setPeriod }: { period: Period; setPeriod: (p:
         {d.status.staleCount > (d.status.weekly?.missing?.length ? 1 : 0) && <div className="notice">Some sources are outdated or failing, so parts of this page may be incomplete. See <a href="#/settings">Settings</a>.</div>}
 
         <Section n={1} title="Business performance" sub="Each business uses its own sources. No combined conversion rate, CPA or ROAS is calculated across businesses.">
-          <div className="grid">{d.businesses.map((b: any) => <BusinessPanel key={b.id} b={b} />)}</div>
+          <div className="grid">{d.businesses.filter((b: any) => !PAUSED_BUSINESSES.has(b.id)).map((b: any) => <BusinessPanel key={b.id} b={b} />)}</div>
           {d.sbChannels.total.revenue !== null && (
             <div className="card flat" style={{ marginTop: 12 }}>
               <h3>Succulents Box channels</h3>
@@ -29,17 +29,17 @@ export function Overview({ period, setPeriod }: { period: Period; setPeriod: (p:
         </Section>
 
         <Section n={2} title="Trends" sub="A few charts by default. Choose more metrics below each set.">
-          <TrendPanel trends={d.trends} initial={["sb:revenue", "sb:conversion_rate", "sb:roas", "p2s:revenue"]} />
+          <TrendPanel trends={d.trends.filter((t: any) => !PAUSED_BUSINESSES.has(t.business))} initial={["sb:revenue", "sb:conversion_rate", "sb:roas", "p2s:revenue"]} />
         </Section>
 
         <Section n={3} title="Advertising" sub={`By business, then platform. ${d.period.label}.`}>
-          <AdvertisingBlock platforms={d.advertising} />
+          <AdvertisingBlock platforms={d.advertising.filter((p: any) => !PAUSED_BUSINESSES.has(p.business))} />
         </Section>
 
         <Section n={4} title="Promotions" sub={d.promotions.note}>
           <div className="grid g2">
-            <div><h3 style={{ marginBottom: 6 }}>Current</h3><PromotionList items={d.promotions.current} onOpen={(id) => (location.hash = `#/sb/promotions/${id}`)} /></div>
-            <div><h3 style={{ marginBottom: 6 }}>Upcoming (next 45 days)</h3><PromotionList items={d.promotions.upcoming} onOpen={(id) => (location.hash = `#/sb/promotions/${id}`)} /></div>
+            <div><h3 style={{ marginBottom: 6 }}>Current</h3><PromotionList items={d.promotions.current.filter((p: any) => !PAUSED_BUSINESSES.has(p.business_id))} onOpen={(id) => (location.hash = `#/sb/promotions/${id}`)} /></div>
+            <div><h3 style={{ marginBottom: 6 }}>Upcoming (next 45 days)</h3><PromotionList items={d.promotions.upcoming.filter((p: any) => !PAUSED_BUSINESSES.has(p.business_id))} onOpen={(id) => (location.hash = `#/sb/promotions/${id}`)} /></div>
           </div>
         </Section>
 
