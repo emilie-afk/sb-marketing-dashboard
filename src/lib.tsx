@@ -40,6 +40,8 @@ export const range = (r: { start: string; end: string } | null | undefined) => (
 export const money = (v: number | null | undefined) => (v === null || v === undefined ? "Missing" : (v < 0 ? "-$" : "$") + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
 export const pct = (v: number | null | undefined) => (v === null || v === undefined ? "N/A" : `${v.toFixed(1)}%`);
 export const BUSINESS_NAMES: Record<string, string> = { sb: "Succulents Box", p2s: "P2S", perksradar: "Perksradar" };
+/** Businesses on pause: hidden from the navigation and the overview. Their data and direct links are kept. */
+export const PAUSED_BUSINESSES = new Set<string>(["perksradar"]);
 export const PLATFORM_NAMES: Record<string, string> = { google: "Google Ads", facebook: "Facebook / Meta", amazon: "Amazon Ads", etsy: "Etsy Ads", tiktok: "TikTok", linkedin: "LinkedIn Ads", pinterest: "Pinterest Ads", openai: "OpenAI Ads" };
 export const when = (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }) : "Never");
 
