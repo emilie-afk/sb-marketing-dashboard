@@ -22,6 +22,7 @@ import { checkSubmission } from "../shared/submission";
 import { applySubmission } from "./imports";
 import { one } from "./db";
 import { pullCheck } from "./pullCheck";
+import { handleReadonly } from "./readonlyApi";
 
 export function createApp() {
   const r = new Router();
@@ -44,6 +45,8 @@ export function createApp() {
       if (path === "/auth/logout" && req.method === "POST") return logoutResponse(req);
       if (path === "/submissions" && req.method === "POST") return await submission(req);
       if (path === "/pull-check" && req.method === "POST") return await pullCheck(req);
+      // Read-only API for the management dashboard: its own credential only, no session, no writes (server/readonlyApi.ts).
+      if (path === "/readonly/v1" || path.startsWith("/readonly/v1/")) return await handleReadonly(req);
       // Slack review scanner: its own secret only (no session, no automation token); submit batches, read its checkpoint.
       if (path.startsWith("/review-intake/")) return await handleReviewIntake(req, path);
       // Gift classification feed for Plant Revenue Breakdown and Gross Profit: per-app feed secret only (no session).
