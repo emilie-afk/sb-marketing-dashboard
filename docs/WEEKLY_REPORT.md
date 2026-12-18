@@ -33,4 +33,5 @@ the settings are added.
 
 `/datasets/reports` adds `origin`, `report_state` (final, corrected or draft) and `current_revision`.
 `/datasets/reports/:id` (or `?revision=N` for one published revision) adds the revision's `corrects_revision`, `correction_note` and `completeness`
-(`complete`, `missing_weekly_figures`, `source_updates`). Content keeps the existing whitelist.
+(`complete`, `missing_weekly_figures`, `source_updates`). Content is the full report except profitability: product lists
+and the corporate gifting summary are reduced to sales figures and status lines (no vendors, costs, profit or margin).

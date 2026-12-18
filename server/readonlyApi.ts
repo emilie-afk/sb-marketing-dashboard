@@ -11,7 +11,9 @@
 // orders, AOV, conversion, ad spend, Perksradar counts), ad campaign performance, promotions, its own tasks and its
 // saved reports. Figures it only COPIES from other apps are not served here: Gross Profit (profit, costs, margin),
 // Product Revenue Breakdown (products/vendors), Corporate Gifting (corporate revenue) and Task Tracker task copies.
-// Read those from the owning apps' own read-only APIs.
+// Read those from the owning apps' own read-only APIs. One exception: a SAVED REPORT is this app's own frozen record,
+// so its product lists and corporate gifting summary are served as the report shows them, reduced to sales figures
+// (product, category, revenue, units, orders, change) and task/status lines: never vendors, costs, profit or margin.
 import type { Router as RouterT } from "./router";
 import { Router } from "./router";
 import type { Session } from "./auth";
@@ -33,6 +35,30 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const READER: Session = Object.freeze({ sub: "readonly-integration", email: "", role: "viewer" }) as Session;
 
 let router: RouterT | null = null;
+// ── Saved-report sections that summarise other apps' data: reduced to what the report shows, nothing financial ──
+const productRow = (p: any) => ({ title: p.title ?? null, category: p.category ?? null, url: p.url ?? null, channel: p.channel_scope ?? null,
+  revenue: p.revenueFig ?? null, units: p.units ?? null, orders: p.orders ?? null, change: p.change ?? null, is_new: !!p.isNew, dropped: !!p.dropped });
+function reportProducts(x: any) {
+  if (!x) return null;
+  const rows = (a: any) => (Array.isArray(a) ? a.map(productRow) : []);
+  const all = Array.isArray(x.products) ? x.products : [];
+  return { period: x.period ?? null, requested: x.requested ?? null, exact: x.exact ?? null, nearest_note: x.nearestNote ?? null, comparison: x.comparison ?? null,
+    scope_label: x.scopeLabel ?? null, channels: x.channels ?? [], categories: x.categories ?? [],
+    sales_source: x.salesSource ? { label: x.salesSource.label ?? null, updated_at: iso(x.salesSource.updated_at ?? x.salesSource.updatedAt) } : null,
+    totals: { products: all.filter((p: any) => !p.dropped).length, dropped: all.filter((p: any) => p.dropped).length },
+    top: rows(x.revenueLeaders), growing: rows(x.growing), declining: rows(x.declining), new_gaining: rows(x.newGaining),
+    dropped: rows(all.filter((p: any) => p.dropped)).slice(0, 20) };
+}
+function reportCorporate(c: any) {
+  if (!c) return null;
+  const w = c.workflow?.ok ? c.workflow : null;
+  return { sample_signups: c.sample_signups ? { count: c.sample_signups.count ?? null, checked_at: iso(c.sample_signups.checked_at) } : null,
+    workflow: w ? { as_of: iso(w.as_of), sample_progress: w.sample_progress, follow_ups: w.follow_ups,
+      recent: (w.recent ?? []).map((r: any) => ({ kind: r.kind, title: r.title, at: iso(r.at), status: r.status })) } : null };
+}
+const reportCorporateGifts = (g: any) => (g ? { completed: (g.completed ?? []).map((x: any) => ({ title: x.title, owner: x.owner ?? null,
+  marketplaces: x.marketplaces ?? [], completed_on: x.completed_on ?? null, source: x.source ?? null, kind: x.kind ?? null })) } : null);
+
 async function viaRoute(path: string, params: Record<string, string | null | undefined> = {}) {
   if (!router) { router = new Router(); registerWork(router); registerReports(router); }
   const url = new URL(`https://readonly.invalid/api${path}`);
@@ -189,7 +215,9 @@ export const readonlyHandler = createReadonlyApi({
               content: c ? {
               period: c.period ?? null, generated_on: c.generated_on ?? null, performance: c.performance ?? null,
               channels: c.channels ?? null, funnel: c.funnel ?? null, advertising: c.advertising ?? null,
-              promotions: c.promotions ?? null, activities: c.activities ?? null } : null } : null },
+              promotions: c.promotions ?? null, activities: c.activities ?? null,
+              products: reportProducts(c.products), p2s_products: reportProducts(c.p2s_products),
+              corporate: reportCorporate(c.corporate), corporate_gifts: reportCorporateGifts(c.corporate_gifts) } : null } : null },
           status: rev ? "ok" : "empty", status_reasons: rev ? [] : ["no_published_revision"], data_updated_at: iso(rev?.published_at),
         };
       },

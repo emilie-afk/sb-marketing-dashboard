@@ -85,8 +85,36 @@ describe("published report content", () => {
     const r = await ro(`/datasets/reports/${created.body.id}`);
     expect(r.status).toBe(200);
     const c = r.body.data.published_revision.content;
-    expect(Object.keys(c).sort()).toEqual(["activities", "advertising", "channels", "funnel", "generated_on", "performance", "period", "promotions"]);
+    expect(Object.keys(c).sort()).toEqual(["activities", "advertising", "channels", "corporate", "corporate_gifts", "funnel", "generated_on", "p2s_products", "performance", "period", "products", "promotions"]);
     expect(c.channels.total.revenue).toBe(1200);
     expect(c.funnel.map((m: any) => m.key)).toContain("conversion_rate");
+    expect(JSON.stringify(c)).not.toMatch(/profitability|gross_profit|margin/);
+  });
+
+  it("serves a saved report's product lists and corporate summary without vendors, costs or profit", async () => {
+    const row = (title: string, extra: any = {}) => ({ product_id: "p-" + title, title, category: "Succulent", url: "https://shop.example.test/" + title, vendor_id: "v1", vendor: "Synthetic Vendor Co",
+      channel_scope: "channel:shopify_report", revenue: 120, units: 4, orders: 3, gross_profit: 60, cost_state: "complete", revenueFig: { state: "value", value: 120 },
+      grossProfit: { state: "value", value: 60 }, margin: { state: "value", value: 0.5 }, change: { label: "up", percent: 20 }, isNew: false, dropped: false, ...extra });
+    const products = { period: week, requested: week, exact: true, comparison: null, scopeLabel: "Shopify", channels: ["channel:shopify_report"], categories: ["Succulent"],
+      salesSource: { id: "s", label: "Synthetic sales", updatedAt: "2030-01-01T00:00:00Z" }, vendorProfit: { covered: true, note: "x" },
+      revenueLeaders: [row("Aloe")], profitLeaders: [row("Aloe")], growing: [row("Aloe")], declining: [], newGaining: [row("Jade", { isNew: true })],
+      vendors: [{ id: "v1", name: "Synthetic Vendor Co", grossProfit: { state: "value", value: 60 } }], products: [row("Aloe"), row("Jade", { isNew: true }), row("Fern", { dropped: true, revenue: 0 })],
+      costCoverage: { products: 2, missingCost: 0, partialCost: 0 } };
+    const content = { period: { start: week.start, end: week.end }, generated_on: week.end, performance: [], products, p2s_products: products,
+      profitability: { metrics: [{ key: "gross_profit", value: { state: "value", value: 60 } }] },
+      corporate: { sample_signups: { count: 3, checked_at: "2030-01-01T00:00:00Z" }, workflow: { ok: true, as_of: "2030-01-01T00:00:00Z", sample_progress: { tracked: 1, by_status: {} }, follow_ups: { open: 1, overdue: 0 },
+        recent: [{ kind: "decision", title: "Pick box", supplier: "Synthetic Supplier", at: "2030-01-01T00:00:00Z", status: "open" }] } },
+      corporate_gifts: { completed: [{ id: "x", title: "Send samples", owner: "A", marketplaces: ["Market A"], completed_on: week.end, source: "Checked off", kind: "Check-off" }] } };
+    const rep = await q("insert into reports (kind, business_id, period_start, period_end, title, created_by) values ('monthly', null, $1, $2, 'Synthetic', 'e@example.test') returning id", [week.start, week.end]);
+    await q("insert into report_revisions (report_id, revision, state, content, created_by, published_at) values ($1, 1, 'published', $2, 'e@example.test', now())", [rep[0].id, JSON.stringify(content)]);
+    const c = (await ro(`/datasets/reports/${rep[0].id}`)).body.data.published_revision.content;
+    expect(JSON.stringify(c)).not.toMatch(/Synthetic Vendor Co|Synthetic Supplier|vendor|gross_?[pP]rofit|grossProfit|margin|profitability|costCoverage/);
+    expect(c.products.top).toEqual([{ title: "Aloe", category: "Succulent", url: "https://shop.example.test/Aloe", channel: "channel:shopify_report", revenue: { state: "value", value: 120 }, units: 4, orders: 3, change: { label: "up", percent: 20 }, is_new: false, dropped: false }]);
+    expect(c.products.new_gaining.map((p: any) => p.title)).toEqual(["Jade"]);
+    expect(c.products.dropped.map((p: any) => p.title)).toEqual(["Fern"]);
+    expect(c.products.totals).toEqual({ products: 2, dropped: 1 });
+    expect(c.products.sales_source).toEqual({ label: "Synthetic sales", updated_at: "2030-01-01T00:00:00.000Z" });
+    expect(c.corporate.workflow.recent).toEqual([{ kind: "decision", title: "Pick box", at: "2030-01-01T00:00:00.000Z", status: "open" }]);
+    expect(c.corporate_gifts.completed[0]).toEqual({ title: "Send samples", owner: "A", marketplaces: ["Market A"], completed_on: week.end, source: "Checked off", kind: "Check-off" });
   });
 });
