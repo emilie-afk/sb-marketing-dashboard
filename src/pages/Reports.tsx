@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { useApi, Async, Tabs, range, BUSINESS_NAMES, api, fmt, when, Section } from "../lib";
-import { MetricTile, AdvertisingBlock, PromotionList, ActivityList, VendorTable } from "../components";
+import { useApi, Async, Tabs, range, BUSINESS_NAMES, api, fmt, when, Section, money } from "../lib";
+import { MetricTile, AdvertisingBlock, PromotionList, ActivityList, VendorTable, ItemTypes } from "../components";
 import { Upload } from "./Tasks";
+import { ProductTable } from "./Business";
 
 export function ReportsPage({ role }: { role: string }) {
   const id = location.hash.replace(/^#\/?/, "").split("/")[1];
@@ -54,16 +55,25 @@ function ReportView({ id, role }: { id: string; role: string }) {
     </div>
     <p className="sub">Figures are frozen in this revision from {v?.source_runs?.length ?? 0} import run(s). Later data or task changes do not alter it; a correction creates a new revision.</p>
     {c && <>
-      <Section title="Performance and trends" sub={c.period.label}>{c.performance.map((b: any) => <div key={b.business} className="card flat" style={{ marginBottom: 10 }}><h3>{BUSINESS_NAMES[b.business]}</h3><div className="grid g4">{b.metrics.map((m: any) => <MetricTile key={m.key} m={m} />)}</div></div>)}</Section>
+      <Section title="Performance and trends" sub={`${c.period.label}. Changes vs the previous period, the same dates last month and the same dates last year.`}>{c.performance.map((b: any) => <div key={b.business} className="card flat" style={{ marginBottom: 10 }}><h3>{BUSINESS_NAMES[b.business]}</h3><div className="grid g4">{b.metrics.map((m: any) => <MetricTile key={m.key} m={m} />)}</div></div>)}</Section>
+      {c.channels && <Section title="Revenue by channel – Succulents Box" sub={c.channels.priorRange ? `Compared with ${range(c.channels.priorRange)}.` : undefined}><ChannelTable ch={c.channels} /></Section>}
+      {c.funnel && <Section title="US website funnel" sub="Shopify, US sessions, humans and bots."><div className="grid g4">{c.funnel.map((m: any) => <MetricTile key={m.key} m={m} />)}</div></Section>}
       <Section title="Advertising"><AdvertisingBlock platforms={c.advertising} /></Section>
+      {c.products && <ProductSections title="Products – Succulents Box" p={c.products} kind="Categories" />}
+      {c.products && c.products.vendors?.length > 0 && <Section title="Vendors – Succulents Box" sub={c.products.scopeLabel}><VendorTable vendors={c.products.vendors} profit={c.products.vendorProfit} /></Section>}
+      {c.profitability && <Section title="Profitability – Succulents Box" sub={`Published results from the Gross Profit app, for the ${c.profitability.scopeLabel}. The newest days are often not published yet; each figure shows the dates it covers.`}>
+        <div className="grid g4">{c.profitability.metrics.map((m: any) => <MetricTile key={m.key} m={m} />)}</div></Section>}
+      {c.p2s_products && <ProductSections title="P2S products" p={c.p2s_products} kind="Item types" />}
+      {(c.corporate || c.corporate_gifts) && <Section title="Corporate gifting">
+        {c.corporate && <CorporateSnapshot d={c.corporate} />}
+        {c.corporate_gifts && <><h3 style={{ margin: "12px 0 6px" }}>Completed this week</h3><div className="sub" style={{ marginBottom: 6 }}>Check-off items completed this week (work owned outside Marketing), each once. Marketing tasks are counted through Task Tracker.</div>
+          {c.corporate_gifts.completed.length ? <div className="table-wrap"><table><thead><tr><th>Completed</th><th>Action</th><th>Marketplaces</th><th>Owner</th><th>How</th></tr></thead>
+          <tbody>{c.corporate_gifts.completed.map((x: any) => <tr key={x.id}><td>{x.completed_on}</td><td>{x.title}</td><td>{x.marketplaces.join(", ")}</td><td>{x.owner ?? "—"}</td><td>{x.source}{x.kind !== "Check-off" ? ` · ${x.kind}` : ""}</td></tr>)}</tbody></table></div>
+          : <div className="state">No check-off items completed in this period.</div>}</>}
+      </Section>}
       <Section title="Promotions" sub="Promotions whose dates overlap this period.">
         <PromotionList items={[...c.promotions.current, ...c.promotions.upcoming]} /></Section>
       <Section title="Activities" sub="Activities reported for this period. A week running past the period counts by the share of its days inside it.">{c.activities.length ? <ActivityList items={c.activities} /> : <div className="state">None reported.</div>}</Section>
-      {c.corporate_gifts && <Section title="Corporate Gifts → Completed" sub="Check-off items completed this week (work owned outside Marketing), each once. Marketing tasks are counted through Task Tracker.">
-        {c.corporate_gifts.completed.length ? <div className="table-wrap"><table><thead><tr><th>Completed</th><th>Action</th><th>Marketplaces</th><th>Owner</th><th>How</th></tr></thead>
-          <tbody>{c.corporate_gifts.completed.map((x: any) => <tr key={x.id}><td>{x.completed_on}</td><td>{x.title}</td><td>{x.marketplaces.join(", ")}</td><td>{x.owner ?? "—"}</td><td>{x.source}{x.kind !== "Check-off" ? ` · ${x.kind}` : ""}</td></tr>)}</tbody></table></div>
-          : <div className="state">No check-off items completed in this period.</div>}</Section>}
-      {c.products && c.products.vendors?.length > 0 && <Section title="Product and vendor details" sub={c.products.scopeLabel}><VendorTable vendors={c.products.vendors.slice(0, 10)} profit={c.products.vendorProfit} /></Section>}
     </>}
     <Section title="Files" sub="Original images, PDFs, spreadsheets and report packs. Images are attached as files only; they never feed charts.">
       {d.files.length ? <ul className="list">{d.files.map((f: any) => <li key={f.id}><a href={`/api/attachments/${f.id}`} target="_blank" rel="noreferrer">{f.filename}</a> <span className="sub">{f.content_type} · {Math.round(f.size_bytes / 1024)} KB · {f.uploaded_by}</span></li>)}</ul> : <div className="sub">No files.</div>}
@@ -72,3 +82,43 @@ function ReportView({ id, role }: { id: string; role: string }) {
   </div>; }}</Async>;
 }
 export { fmt };
+
+function ChannelTable({ ch }: { ch: any }) {
+  const n = (v: number | null | undefined) => (v === null || v === undefined ? "Missing" : v.toLocaleString("en-US"));
+  return <div className="card flat"><div className="table-wrap"><table>
+    <thead><tr><th>Channel</th><th className="n">Revenue</th><th className="n">Orders</th><th className="n">Previous revenue</th><th className="n">Previous orders</th></tr></thead>
+    <tbody>
+      {ch.tracked.map((r: any) => <tr key={r.scope}><td>{r.label}</td><td className="n">{money(r.revenue)}</td><td className="n">{n(r.orders)}</td><td className="n">{money(r.prior?.revenue)}</td><td className="n">{n(r.prior?.orders)}</td></tr>)}
+      <tr><td>Other channels (not itemized)</td><td className="n">{money(ch.otherRevenue)}</td><td className="n"></td><td className="n">{money(ch.priorOtherRevenue)}</td><td className="n"></td></tr>
+      <tr><td><b>All channels (reported total)</b></td><td className="n"><b>{money(ch.total.revenue)}</b></td><td className="n"><b>{n(ch.total.orders)}</b></td><td className="n">{money(ch.priorTotal?.revenue)}</td><td className="n">{n(ch.priorTotal?.orders)}</td></tr>
+    </tbody></table></div><div className="sub">{ch.note}</div></div>;
+}
+
+function ProductSections({ title, p, kind }: { title: string; p: any; kind: string }) {
+  if (!p.products?.length) return <Section title={title}><div className="state">No product-level sales saved for this period.</div></Section>;
+  return <Section title={title} sub={`${p.scopeLabel}. ${range(p.period)}${p.comparison ? `, compared with ${range(p.comparison)}` : ""}.`}>
+    <h3 style={{ margin: "4px 0 6px" }}>{kind}</h3><ItemTypes products={p.products} hasComparison={!!p.comparison} />
+    <h3 style={{ margin: "14px 0 6px" }}>Best sellers</h3><ProductTable rows={p.revenueLeaders.slice(0, 10)} />
+    <h3 style={{ margin: "14px 0 6px" }}>New products gaining sales</h3><ProductTable rows={p.newGaining} empty="No new products with sales in this period." />
+    <div className="grid g2">
+      <div><h3 style={{ margin: "14px 0 6px" }}>Growing</h3><ProductTable rows={p.growing} /></div>
+      <div><h3 style={{ margin: "14px 0 6px" }}>Declining</h3><ProductTable rows={p.declining} /></div>
+    </div>
+  </Section>;
+}
+
+const SAMPLE_ORDER: [string, string][] = [["requested", "Requested"], ["approved", "Approved"], ["shipped", "Shipped"], ["delivered", "Delivered"], ["cancelled", "Cancelled"]];
+/** Corporate Gifting state saved when the revision was made (the app's current status, not a period figure). */
+function CorporateSnapshot({ d }: { d: any }) {
+  const w = d.workflow;
+  return <div className="card flat">
+    <p>Sample box signups: {d.sample_signups?.count != null ? <><b>{d.sample_signups.count.toLocaleString("en-US")}</b> all-time</> : "Unavailable"}</p>
+    {!w || w.ok === false ? <p>Workflow summary unavailable{w?.reason === "not_configured" ? ": the Corporate Gifting app is not connected." : "."}</p> : <>
+      {w.as_of && <div className="sub">Status from the Corporate Gifting app as of {when(w.as_of)}.</div>}
+      <p>Sample boxes: {w.sample_progress.tracked === 0 ? "none tracked" : <>{SAMPLE_ORDER.map(([k, l]) => `${l} ${w.sample_progress.by_status[k] ?? 0}`).join(" · ")} <span className="sub">({w.sample_progress.tracked} tracked)</span></>}</p>
+      <p>Follow-ups: <b>{w.follow_ups.open}</b> open · <b>{w.follow_ups.overdue}</b> overdue</p>
+      {w.recent?.length > 0 && <><div className="sub">Recent decisions and blockers (last 30 days)</div>
+        <ul>{w.recent.map((r: any, i: number) => <li key={i}><b>{r.kind === "blocker" ? "Blocker" : "Decision"}:</b> {r.title}{r.supplier ? ` (${r.supplier})` : ""} <span className="sub">{String(r.at).slice(0, 10)}{r.kind === "blocker" && r.status !== "open" ? " · resolved" : ""}</span></li>)}</ul></>}
+    </>}
+  </div>;
+}

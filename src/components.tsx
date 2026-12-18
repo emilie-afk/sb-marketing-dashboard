@@ -63,6 +63,7 @@ export function MetricTile({ m }: { m: any }) {
       {m.value.state !== "value" && m.value.note && m.value.state !== "missing" && m.value.note !== cov?.note && <div className="sub">{m.value.note}</div>}
       {reason && <div className="sub">Unavailable for this period: {reason}</div>}
       {m.priorRange && <div className="d"><ChangeText c={m.change} unit={m.unit} /> <span className="sub">vs {range(m.priorRange)}</span></div>}
+      {m.others?.map((o: any) => o.priorRange && o.change && <div key={o.kind} className="d"><ChangeText c={o.change} unit={m.unit} /> <span className="sub">vs {range(o.priorRange)}</span></div>)}
       {cov?.status === "gaps" && <div className="sub bad">{cov.note}</div>}
       {m.partialNote && <div className="sub">{m.partialNote}</div>}
     </div>

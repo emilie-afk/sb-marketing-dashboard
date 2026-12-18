@@ -5,8 +5,13 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Router } from "../router";
 import { query, one, tx } from "../db";
 import { badRequest, notFound, readJson, HttpError, json, forbidden } from "../http";
-import { isIsoDate, formatRange, todayIn, OPERATIONS_TZ, dayCount } from "../../shared/dates";
+import { isIsoDate, formatRange, todayIn, OPERATIONS_TZ, dayCount, comparisonPeriod, ComparisonKind } from "../../shared/dates";
 import { businessHeadline, advertising, productsAndVendors } from "./dashboard";
+import { compared } from "../metricQuery";
+import { totalWithBreakdown, trackedChannels } from "../../shared/scope";
+import { GP_SCOPE, GP_SCOPE_LABEL } from "../adapters/grossProfit";
+import { corporateSampleSignups, corporateWorkflow } from "../adapters/corporateGifting";
+import { PAUSED_BUSINESSES } from "../../shared/businesses";
 import { periodWithin, overlapShare } from "../../shared/coverage";
 import { blobStore } from "../blobStore";
 import { audit } from "../audit";
@@ -93,12 +98,46 @@ export async function corporateCompletedInPeriod(b: string | null, start: string
 }
 
 /** Freezes the report content for exactly its period, with the import runs it used. */
+/** The other comparisons a report shows next to "vs previous period". */
+const EXTRA_COMPARISONS: ComparisonKind[] = ["same_dates_last_month", "same_dates_last_year"];
+const FUNNEL = ["add_to_cart_rate", "checkout_rate", "conversion_rate", "bot_sessions"];
+const PROFIT = ["gross_profit", "gross_profit_revenue_basis", "margin", "product_cost", "shipping_cost"];
+
+/** Headline metrics vs the previous period, each carrying its change vs the same dates last month and last year. */
+async function headlineWithComparisons(b: string, range: { start: string; end: string }) {
+  const metrics: any[] = await businessHeadline(b, range, "previous_period");
+  for (const kind of EXTRA_COMPARISONS) {
+    const other: any[] = await businessHeadline(b, range, kind);
+    for (const m of metrics) {
+      const o = other.find((x) => x.key === m.key);
+      (m.others ??= []).push({ kind, change: o?.change ?? null, priorRange: o?.priorRange ?? null });
+    }
+  }
+  return metrics;
+}
+
+async function channelTotals(range: { start: string; end: string }) {
+  const figures = async (scope: string, r: { start: string; end: string }) => {
+    const v = await compared("sb", "revenue", scope, r, null), o = await compared("sb", "orders", scope, r, null);
+    return { revenue: v.value.state === "value" ? v.value.value : null, orders: o.value.state === "value" ? o.value.value : null };
+  };
+  const prior = comparisonPeriod(range, "previous_period");
+  const rows = [];
+  for (const [ch, label] of Object.entries(trackedChannels())) {
+    const scope = `channel:${ch}`;
+    rows.push({ scope, label, ...(await figures(scope, range)), prior: await figures(scope, prior) });
+  }
+  const cur = totalWithBreakdown(await figures("all", range), rows);
+  const before = totalWithBreakdown(await figures("all", prior), rows.map((r) => ({ ...r, ...r.prior })));
+  return { ...cur, priorRange: { start: prior.start, end: prior.end }, priorTotal: before.total, priorOtherRevenue: before.otherRevenue };
+}
+
 export async function buildSnapshot(b: string | null, start: string, end: string) {
   const range = { start, end };
   const today = todayIn(OPERATIONS_TZ);
-  const businesses = b ? [b] : ["sb", "p2s", "perksradar"];
+  const businesses = b ? [b] : ["sb", "p2s", "perksradar"].filter((x) => !PAUSED_BUSINESSES.has(x));
   const performance: any[] = [];
-  for (const id of businesses) performance.push({ business: id, metrics: await businessHeadline(id, range, "previous_period") });
+  for (const id of businesses) performance.push({ business: id, metrics: await headlineWithComparisons(id, range) });
   const activities = await activitiesInPeriod(b, start, end);
   const runs = (await query<{ id: string; s: string; e: string; g: string }>(
     `select distinct import_run_id as id, to_char(period_start,'YYYY-MM-DD') s, to_char(period_end,'YYYY-MM-DD') e, granularity::text g from observations where status = 'active' and ($1::text is null or business_id = $1) and period_end >= $2 and period_start <= $3
@@ -106,13 +145,26 @@ export async function buildSnapshot(b: string | null, start: string, end: string
      union select distinct import_run_id, to_char(period_start,'YYYY-MM-DD'), to_char(period_end,'YYYY-MM-DD'), 'exact' from product_observations where status = 'active' and ($1::text is null or business_id = $1) and period_start = $2 and period_end = $3`, [b, start, end]))
     .filter((x) => x.g === "exact" || periodWithin({ start: x.s, end: x.e, granularity: x.g }, range));
   const runIds = new Set([...runs.map((r) => r.id), ...activities.map((a: any) => a.import_run_id)].filter(Boolean));
+  const sb = !b || b === "sb", p2s = !b || b === "p2s";
+  const funnel: any[] = [], profit: any[] = [];
+  if (sb) {
+    for (const k of FUNNEL) funnel.push(await compared("sb", k, "all", range, "previous_period"));
+    for (const k of PROFIT) profit.push(await compared("sb", k, GP_SCOPE, range, "previous_period"));
+  }
+  const [signups, workflow] = sb ? await Promise.all([corporateSampleSignups().catch(() => null), corporateWorkflow().catch(() => null)]) : [null, null];
   return {
     content: {
       period: { start, end, label: formatRange(range) }, generated_on: today,
-      performance, advertising: await advertising(b, range),
-      promotions: { current: await promotionsInPeriod(b, start, end), upcoming: [], note: "Promotions whose dates overlap this period. Dates do not prove a launch; see execution status." },
-      activities: activities.map(({ import_run_id, ...a }: any) => a),
-      products: !b || b === "sb" ? await productsAndVendors("sb", range, "previous_period", {}, { nearest: false }) : null,
+      performance,
+      channels: sb ? await channelTotals(range) : null,
+      funnel: sb ? funnel : null,
+      advertising: (await advertising(b, range)).filter((p: any) => !PAUSED_BUSINESSES.has(p.business)),
+      promotions: { current: (await promotionsInPeriod(b, start, end)).filter((p: any) => b || !PAUSED_BUSINESSES.has(p.business_id)), upcoming: [], note: "Promotions whose dates overlap this period. Dates do not prove a launch; see execution status." },
+      activities: activities.map(({ import_run_id, ...a }: any) => a).filter((a: any) => b || !PAUSED_BUSINESSES.has(a.business_id)),
+      products: sb ? await productsAndVendors("sb", range, "previous_period", {}, { nearest: false }) : null,
+      profitability: sb ? { metrics: profit, scopeLabel: GP_SCOPE_LABEL } : null,
+      p2s_products: p2s ? await productsAndVendors("p2s", range, "previous_period", {}, { nearest: false }) : null,
+      corporate: sb ? { sample_signups: signups, workflow } : null,
       corporate_gifts: await corporateCompletedInPeriod(b, start, end),
     },
     runs: [...runIds] as string[],

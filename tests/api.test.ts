@@ -679,6 +679,27 @@ describe("reports", () => {
     const s1 = await buildSnapshot("sb", week.start, week.end);
     expect(s1.content.performance).toBeTruthy();
   });
+  it("a snapshot carries the same sections as the weekly Slack report", async () => {
+    const s = (await buildSnapshot(null, week.start, week.end)).content as any;
+    // Paused businesses are left out of all-business reports.
+    expect(s.performance.map((p: any) => p.business)).toEqual(["sb", "p2s"]);
+    const revenue = s.performance[0].metrics.find((m: any) => m.key === "revenue");
+    expect(revenue.value.value).toBe(1300);
+    expect(revenue.others.map((o: any) => o.kind)).toEqual(["same_dates_last_month", "same_dates_last_year"]);
+    expect(revenue.others[0].priorRange).toBeTruthy();
+    expect(s.channels.total).toBeTruthy();
+    expect(s.channels.priorRange.end < week.start).toBe(true);
+    expect(s.funnel.map((m: any) => m.key)).toEqual(["add_to_cart_rate", "checkout_rate", "conversion_rate", "bot_sessions"]);
+    expect(s.profitability.metrics.map((m: any) => m.key)).toEqual(["gross_profit", "gross_profit_revenue_basis", "margin", "product_cost", "shipping_cost"]);
+    expect(s.p2s_products).toBeTruthy();
+    expect(s.corporate).toHaveProperty("workflow");
+    expect(Array.isArray(s.promotions.current)).toBe(true);
+    expect(Array.isArray(s.activities)).toBe(true);
+    // A P2S-only report leaves out the Succulents Box sections.
+    const p = (await buildSnapshot("p2s", week.start, week.end)).content as any;
+    expect(p.channels).toBeNull(); expect(p.funnel).toBeNull(); expect(p.profitability).toBeNull(); expect(p.products).toBeNull(); expect(p.corporate).toBeNull();
+    expect(p.p2s_products).toBeTruthy();
+  });
 });
 
 describe("private attachments", () => {

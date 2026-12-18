@@ -83,7 +83,7 @@ function Sales({ id, period, setPeriod }: { id: string; period: Period; setPerio
     </>)}</Async>;
 }
 
-function ProductTable({ rows, empty }: { rows: any[]; empty?: string }) {
+export function ProductTable({ rows, empty }: { rows: any[]; empty?: string }) {
   if (!rows.length) return <div className="state">{empty ?? "None."}</div>;
   return <div className="table-wrap"><table>
     <thead><tr><th>Product</th><th>Category</th><th>Vendor</th><th className="n">Revenue</th><th className="n">Units</th><th className="n">Gross profit</th><th className="n">Margin</th><th className="n">Change</th></tr></thead>
