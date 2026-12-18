@@ -20,6 +20,7 @@ import { isPlanningOwner } from "./planning";
 import { clientFromRequest, assertClientMay } from "./automation";
 import { checkSubmission } from "../shared/submission";
 import { applySubmission } from "./imports";
+import { requestWeeklyReportCheck } from "./syncJobs";
 import { one } from "./db";
 import { pullCheck } from "./pullCheck";
 import { handleReadonly } from "./readonlyApi";
@@ -90,6 +91,8 @@ async function submission(req: Request) {
   if (!checked.ok) return json({ outcome: "rejected", message: "The submission is not valid.", errors: checked.errors }, 422);
   assertClientMay(client, checked.value.envelope.source, checked.value.envelope.business);
   const receipt = await applySubmission(checked.value, `client:${client.label}`, "submission.api", `client:${client.id}`);
+  // Accepted figures may complete or correct a weekly report: queue one check in the background (never compiled here).
+  if (receipt.outcome === "accepted") await requestWeeklyReportCheck("after submission");
   const status = receipt.outcome === "accepted" ? 201 : receipt.outcome === "unchanged" ? 200 : receipt.outcome === "rejected" ? 409 : 500;
   return json(receipt, status);
 }

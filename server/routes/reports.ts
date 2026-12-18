@@ -172,6 +172,15 @@ export async function buildSnapshot(b: string | null, start: string, end: string
 }
 
 export function registerReports(r: Router) {
+  // Automatic weekly report: status, and an explicit re-check (queued as a background job, never run in the request).
+  r.get("/reports/automation", async () => (await import("../weeklyReport")).weeklyReportStatus());
+  r.post("/reports/automation/check", async ({ req, session }) => {
+    const b = await readJson(req).catch(() => ({}));
+    const { enqueueWeeklyReport } = await import("../syncJobs");
+    const res = await enqueueWeeklyReport("manual", session.email, b?.force === true);
+    await audit(session.email, "report.automation_check", "report", undefined, { force: b?.force === true });
+    return json(res, res.outcome === "queued" ? 202 : res.outcome === "already_running" ? 200 : 503);
+  }, "editor");
   r.get("/reports", async ({ url }) => {
     const kind = url.searchParams.get("kind"), b = url.searchParams.get("business");
     return query(`select r.*, to_char(period_start,'YYYY-MM-DD') period_start, to_char(period_end,'YYYY-MM-DD') period_end,
