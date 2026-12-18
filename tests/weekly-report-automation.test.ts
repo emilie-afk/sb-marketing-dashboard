@@ -133,7 +133,13 @@ describe("automatic weekly report", () => {
     const d = await ro(`/datasets/reports/${auto.id}`);
     expect(d.body.data.published_revision.completeness).toMatchObject({ complete: true, missing_weekly_figures: [] });
     expect(d.body.data.published_revision.completeness.source_updates.length).toBeGreaterThan(0);
-    expect(Object.keys(d.body.data.published_revision.content).sort()).toEqual(["activities", "advertising", "channels", "funnel", "generated_on", "performance", "period", "promotions"]);
+    const content = d.body.data.published_revision.content;
+    expect(Object.keys(content).sort()).toEqual(["activities", "advertising", "channels", "corporate", "corporate_gifts", "funnel", "generated_on", "p2s_products", "performance", "period", "products", "promotions"]);
+    // The full report, minus anything financial: no profitability section, and product lists without vendors, costs or profit.
+    const text = JSON.stringify(content);
+    expect(text).not.toMatch(/gross_?[pP]rofit|margin|vendor|product_cost|shipping_cost|grossProfit|profitability/);
+    expect(content.products).toMatchObject({ top: expect.any(Array), growing: expect.any(Array), new_gaining: expect.any(Array), totals: expect.any(Object) });
+    for (const row of [...content.products.top, ...content.p2s_products.top]) expect(Object.keys(row).sort()).toEqual(["category", "change", "channel", "dropped", "is_new", "orders", "revenue", "title", "units", "url"]);
     expect((await ro(`/datasets/reports/${draft.body.id}`)).body.data.published_revision).toBeNull();
     // Reading never writes or compiles.
     const before = (await q("select count(*)::int n from report_revisions"))[0].n;
