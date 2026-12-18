@@ -20,6 +20,7 @@ import { pullTaskTracker, taskTrackerConfigured, TT_SOURCE_ID } from "./adapters
 import { syncCorporateTasks } from "./corporateTasks";
 import { linkIntakeTasks } from "./intakeLinks";
 import { logServerError, redact } from "./redact";
+import { checkWeeklyReports, weeklyCheckNeeded, weeklyRetryNeeded } from "./weeklyReport";
 
 export const JOB_LIMITS = {
   leaseMinutes: 16,            // background functions stop after 15 minutes
@@ -49,7 +50,7 @@ export const PULLS: Record<PullKind, { sourceId: string; label: string; configur
 };
 export const pullKindForSource = (sourceId: string) => (Object.entries(PULLS).find(([, p]) => p.sourceId === sourceId)?.[0] ?? null) as PullKind | null;
 
-type Job = { id: string; kind: "sheet" | PullKind; sheet_source_id: string | null; trigger: "schedule" | "manual"; actor: string };
+type Job = { id: string; kind: "sheet" | PullKind | "weekly_report"; sheet_source_id: string | null; trigger: "schedule" | "manual"; actor: string };
 export type EnqueueResult = { outcome: "queued"; job_id: string } | { outcome: "already_running"; job_id: string | null } | { outcome: "failed"; job_id: string; error: string };
 
 function jobKey() {
@@ -122,9 +123,33 @@ export async function enqueueSheetSync(sourceId: string, trigger: Job["trigger"]
   return enqueue("sheet", sourceId, trigger, actor);
 }
 
+/**
+ * Weekly report check (server/weeklyReport.ts): queued after accepted imports and by "Check now". One queued or
+ * running check at a time, so imports arriving close together share one check. `force` compiles the due week even
+ * with weekly figures missing (only from the explicit request).
+ */
+export async function enqueueWeeklyReport(trigger: Job["trigger"], actor: string, force = false) {
+  return enqueue("weekly_report", null, trigger, force ? `${actor}|force` : actor);
+}
+/** After an import: queue a check only when it can matter (new accepted import, or a delivery to retry). */
+export async function requestWeeklyReportCheck(actor = "import") {
+  try { if (await weeklyCheckNeeded()) return await enqueueWeeklyReport("schedule", actor); }
+  catch (e) { logServerError("weekly-report-request", e); }
+  return null;
+}
+async function retryWeeklyReportCheck() {
+  try { if (await weeklyRetryNeeded()) return await enqueueWeeklyReport("schedule", "retry"); }
+  catch (e) { logServerError("weekly-report-retry", e); }
+  return null;
+}
+
 /** Scheduled function: queue every due spreadsheet (and the hourly pull). Does no reading itself. */
 export async function enqueueScheduled(now = new Date()) {
   const work: Promise<EnqueueResult>[] = (await dueSources()).map((s) => enqueue("sheet", s.id, "schedule", "schedule"));
+  // Retry only: a weekly report check that failed, or an import whose check never ran (e.g. the start failed), is
+  // queued again here. Nothing is compiled when nothing changed.
+  const lastWeekly = await one<{ status: string; finished_at: string | null }>("select status, finished_at from sync_jobs where kind = 'weekly_report' order by queued_at desc limit 1");
+  if (!lastWeekly || ["failed", "abandoned", "succeeded", "partial"].includes(lastWeekly.status)) work.push(retryWeeklyReportCheck() as any);
   // Each configured reporting pull once an hour.
   if (now.getUTCMinutes() < 15) for (const [kind, p] of Object.entries(PULLS) as [PullKind, (typeof PULLS)[PullKind]][]) if (p.configured()) work.push(enqueue(kind, null, "schedule", "schedule"));
   return Promise.all(work);
@@ -186,11 +211,15 @@ export async function runJob(jobId: string) {
   });
   if (!job) return { ran: false as const };
   try {
-    const result: any = job.kind === "sheet" ? await runSheetSync(job.sheet_source_id!, job.trigger, job.actor) : await runPull(job.kind, job.actor);
+    const result: any = job.kind === "sheet" ? await runSheetSync(job.sheet_source_id!, job.trigger, job.actor)
+      : job.kind === "weekly_report" ? await checkWeeklyReports({ force: job.actor.endsWith("|force") })
+      : await runPull(job.kind, job.actor);
     // A partial result (some records not imported, or paging not finished) is recorded as partial, not success.
     const status = result?.outcome === "failed" ? "failed" : result?.outcome === "partial" ? "partial" : "succeeded";
     await query("update sync_jobs set status = $2, finished_at = now(), result = $3, error = $4 where id = $1 and status = 'running'",
       [job.id, status, JSON.stringify(result ?? null), status !== "succeeded" ? redact(String(result?.error ?? (status === "partial" ? "Finished with problems." : "Sync failed.")), 500) : null]);
+    // New figures may complete or correct a weekly report: queue one check (shared by imports close together).
+    if (job.kind !== "weekly_report" && status !== "failed") await requestWeeklyReportCheck(`after ${job.kind}`);
     return { ran: true as const, result };
   } catch (e) {
     logServerError("sync-job", e);

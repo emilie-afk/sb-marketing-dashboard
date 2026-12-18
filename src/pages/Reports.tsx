@@ -15,14 +15,38 @@ export function ReportsPage({ role }: { role: string }) {
       <Tabs tabs={[["weekly", "Weekly"], ["monthly", "Monthly"]]} value={kind} onChange={setKind} />
       <div className="toolbar"><label>Business <select value={business} onChange={(e) => setBusiness(e.target.value)}><option value="">Any</option><option value="all">All businesses</option>
         {Object.entries(BUSINESS_NAMES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></label></div>
+      {kind === "weekly" && <AutoWeekly role={role} />}
       {role !== "viewer" && <NewReport kind={kind} onDone={(rid) => (location.hash = `#/reports/${rid}`)} />}
       <Async s={s}>{(rows) => rows.length ? <div className="table-wrap" style={{ marginTop: 12 }}><table>
         <thead><tr><th>Report</th><th>Business</th><th>Period</th><th>Revisions</th></tr></thead>
-        <tbody>{rows.map((r: any) => <tr key={r.id} className="clickable" onClick={() => (location.hash = `#/reports/${r.id}`)}><td><b>{r.title}</b></td><td>{r.business_id ? BUSINESS_NAMES[r.business_id] : "All businesses"}</td>
+        <tbody>{rows.map((r: any) => <tr key={r.id} className="clickable" onClick={() => (location.hash = `#/reports/${r.id}`)}><td><b>{r.title}</b>{r.origin === "automatic" && <span className="chip" style={{ marginLeft: 6 }}>Automatic</span>}</td><td>{r.business_id ? BUSINESS_NAMES[r.business_id] : "All businesses"}</td>
           <td>{range({ start: r.period_start, end: r.period_end })}</td><td>{(r.revisions ?? []).map((v: any) => <span key={v.revision} className={`chip ${v.state === "published" ? "" : "muted"}`} style={{ marginRight: 4 }}>r{v.revision} {v.state}</span>)}</td></tr>)}</tbody>
       </table></div> : <div className="state" style={{ marginTop: 12 }}>No {kind} reports yet.</div>}</Async>
     </div>
   );
+}
+
+/** The automatic weekly report: compiled by the dashboard once the week's weekly figures are in (from the Tuesday after the week). */
+function AutoWeekly({ role }: { role: string }) {
+  const s = useApi<any>("/reports/automation", []);
+  const [msg, setMsg] = useState("");
+  const check = async (force: boolean) => {
+    if (force && !confirm("Compile the due week now, even though some weekly figures are still missing? They will show as Missing in the report.")) return;
+    try { const r = await api("/reports/automation/check", { method: "POST", json: { force } }); setMsg(r.outcome === "already_running" ? "A check is already running." : "Check queued. Reload in a minute."); }
+    catch (e: any) { setMsg(e.message); }
+  };
+  return <Async s={s}>{(d) => <div className="card flat" style={{ marginTop: 12 }}>
+    <div className="toolbar" style={{ margin: 0 }}><b>Automatic weekly report</b>{!d.enabled && <span className="chip warn">Off</span>}<span className="spacer" />
+      {role !== "viewer" && d.enabled && <><button className="btn small" onClick={() => check(false)}>Check now</button>
+        {d.missing.length > 0 && <button className="btn small" onClick={() => check(true)}>Compile with missing figures</button>}</>}</div>
+    <div className="sub" style={{ marginTop: 6 }}>
+      Due week {d.due.label}: {d.missing.length ? <>waiting for {d.missing.join(", ")}.</> : <>weekly figures are in.</>}{" "}
+      Last check {d.state?.last_checked_at ? when(d.state.last_checked_at) : "never"}{d.state?.last_outcome ? ` (${d.state.last_outcome})` : ""}.
+      {d.latest && <> Latest: <a href={`#/reports/${d.latest.id}`}>{d.latest.title}</a>, revision {d.latest.revision}{d.latest.completeness && !d.latest.completeness.complete ? " (compiled with missing figures)" : ""}; Command Center: {d.latest.delivery === "delivered" ? `delivered ${when(d.latest.delivered_at)}` : d.latest.delivery === "not_configured" ? "delivery not configured" : d.latest.delivery ?? "not sent"}{d.latest.delivery_error ? ` (${d.latest.delivery_error})` : ""}.</>}
+      {d.state?.last_error && <span className="bad"> {d.state.last_error}</span>}
+    </div>
+    {msg && <div className="sub">{msg}</div>}
+  </div>}</Async>;
 }
 
 function NewReport({ kind, onDone }: { kind: string; onDone: (id: string) => void }) {
@@ -48,6 +72,8 @@ function ReportView({ id, role }: { id: string; role: string }) {
       <label>Revision <select value={v?.revision ?? ""} onChange={(e) => setRev(Number(e.target.value))}>{d.revisions.map((x: any) => <option key={x.revision} value={x.revision}>r{x.revision} ({x.state}{x.corrects_revision ? `, corrects r${x.corrects_revision}` : ""})</option>)}</select></label>
       {v && <span className={`chip ${v.state === "published" ? "" : "warn"}`}>{v.state === "published" ? `Published ${when(v.published_at)}` : "Draft"}</span>}
       {v?.correction_note && <span className="sub">Correction: {v.correction_note}</span>}
+      {d.report.origin === "automatic" && <span className="chip">Automatic</span>}
+      {v?.completeness && !v.completeness.complete && <span className="chip warn" title={v.completeness.missing_weekly_figures.join(", ")}>Compiled with missing figures</span>}
       <span className="spacer" />
       {role !== "viewer" && v?.state === "draft" && <><button className="btn small primary" onClick={() => act(() => api(`/reports/${id}/publish`, { method: "POST" }))}>Publish</button>
         <button className="btn small" onClick={() => act(() => api(`/reports/${id}/draft`, { method: "DELETE" }))}>Discard draft</button></>}

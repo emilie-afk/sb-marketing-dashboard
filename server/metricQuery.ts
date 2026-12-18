@@ -35,7 +35,10 @@ export function withCompleteness(v: Fig, completeness: string[]): Fig {
 
 export type MetricResult = { key: string; label: string; unit: Unit; value: Fig & { display?: string }; coverage: CoverageResult; timezone: string | null; covered: DateRange | null;
   /** The sources of the observations the value was calculated from. */
-  sourceIds?: string[] };
+  sourceIds?: string[];
+  /** For a rate calculated from counts: the two totals it divides (as stored, never rounded). Absent for a rate
+   *  reported as a rate (month or week figure), which has no counts. */
+  counts?: { numerator: { key: string; value: Fig }; denominator: { key: string; value: Fig } } };
 
 /**
  * Which source a figure is taken from when more than one reports the same metric for the same period. Lower wins.
@@ -120,7 +123,8 @@ export async function metricValue(business: string, key: string, scope: string, 
     }
   }
   return { key, label: d.label, unit: d.unit, value, coverage: n.coverage.status !== "supported" ? n.coverage : m.coverage, timezone: n.timezone ?? m.timezone, covered: n.covered,
-    sourceIds: value.value === null ? [] : [...new Set([...n.sourceIds, ...m.sourceIds])] };
+    sourceIds: value.value === null ? [] : [...new Set([...n.sourceIds, ...m.sourceIds])],
+    counts: { numerator: { key: d.numerator!, value: n.value }, denominator: { key: d.denominator!, value: m.value } } };
 }
 
 export type Latest = { period: DateRange; granularity: string; value: Fig; outside: DateRange[]; earlier?: boolean; sourceIds?: string[] };

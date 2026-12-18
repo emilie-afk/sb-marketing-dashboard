@@ -157,20 +157,36 @@ export const readonlyHandler = createReadonlyApi({
       query: { params: { business: { values: ["sb", "p2s", "perksradar", "all"] }, kind: { re: /^[a-z_]{1,30}$/ } }, page: { default: 50, max: 200 } },
       list: async ({ query }: Ctx) => {
         const rows = (await viaRoute("/reports", { business: query.filters.business, kind: query.filters.kind })) as any[];
-        const data = rows.map((r) => ({ id: r.id, kind: r.kind, business_id: r.business_id ?? null, title: r.title, period: { from: r.period_start, to: r.period_end },
-          revisions: (r.revisions ?? []).map((v: any) => ({ revision: v.revision, state: v.state, published_at: iso(v.published_at), corrects_revision: v.corrects_revision ?? null })),
-          created_at: iso(r.created_at) }));
+        const data = rows.map((r) => {
+          const pub = (r.revisions ?? []).filter((v: any) => v.state === "published").sort((a: any, b: any) => b.revision - a.revision);
+          return { id: r.id, kind: r.kind, business_id: r.business_id ?? null, title: r.title, period: { from: r.period_start, to: r.period_end },
+            // automatic: compiled by the dashboard itself; manual: made on the Reports page. Drafts are listed by number only.
+            origin: r.origin ?? "manual",
+            report_state: pub.length ? (pub[0].corrects_revision != null ? "corrected" : "final") : "draft",
+            current_revision: pub[0]?.revision ?? null, current_published_at: iso(pub[0]?.published_at),
+            revisions: (r.revisions ?? []).map((v: any) => ({ revision: v.revision, state: v.state, published_at: iso(v.published_at), corrects_revision: v.corrects_revision ?? null })),
+            created_at: iso(r.created_at) };
+        });
         const { page, pagination } = paginate(data, query);
         return { data: page, pagination };
       },
       idRe: UUID,
-      detail: async (_c: Ctx, id: string) => {
-        const out: any = await viaRoute(`/reports/${id}`);
+      // ?revision=N reads that published revision (earlier ones stay readable); without it, the latest published one.
+      detailQuery: { params: { revision: { re: /^[1-9]\d{0,5}$/ } } },
+      detail: async (ctx: Ctx, id: string) => {
+        const out: any = await viaRoute(`/reports/${id}`, { revision: ctx.query.filters.revision });
         const rev = out.revision && out.revision.state === "published" ? out.revision : null;
         const c = rev?.content ?? null;
+        const cmp = rev?.completeness ?? null;
         return {
           data: { id: out.report.id, kind: out.report.kind, business_id: out.report.business_id ?? null, title: out.report.title, period: { from: out.report.period_start, to: out.report.period_end },
-            published_revision: rev ? { revision: rev.revision, published_at: iso(rev.published_at), content: c ? {
+            origin: out.report.origin ?? "manual",
+            report_state: rev ? (rev.corrects_revision != null ? "corrected" : "final") : null,
+            published_revision: rev ? { revision: rev.revision, published_at: iso(rev.published_at), corrects_revision: rev.corrects_revision ?? null, correction_note: rev.correction_note ?? null,
+              // Automatic reports: weekly figures still missing when compiled and each source's last update (null for manual reports).
+              completeness: cmp ? { complete: !!cmp.complete, missing_weekly_figures: cmp.missing_weekly_figures ?? [],
+                source_updates: (cmp.source_updates ?? []).map((x: any) => ({ source: x.label, updated_at: iso(x.updated_at) })) } : null,
+              content: c ? {
               period: c.period ?? null, generated_on: c.generated_on ?? null, performance: c.performance ?? null,
               channels: c.channels ?? null, funnel: c.funnel ?? null, advertising: c.advertising ?? null,
               promotions: c.promotions ?? null, activities: c.activities ?? null } : null } : null },
