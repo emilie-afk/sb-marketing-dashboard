@@ -171,7 +171,8 @@ export const readonlyHandler = createReadonlyApi({
         return {
           data: { id: out.report.id, kind: out.report.kind, business_id: out.report.business_id ?? null, title: out.report.title, period: { from: out.report.period_start, to: out.report.period_end },
             published_revision: rev ? { revision: rev.revision, published_at: iso(rev.published_at), content: c ? {
-              period: c.period ?? null, generated_on: c.generated_on ?? null, performance: c.performance ?? null, advertising: c.advertising ?? null,
+              period: c.period ?? null, generated_on: c.generated_on ?? null, performance: c.performance ?? null,
+              channels: c.channels ?? null, funnel: c.funnel ?? null, advertising: c.advertising ?? null,
               promotions: c.promotions ?? null, activities: c.activities ?? null } : null } : null },
           status: rev ? "ok" : "empty", status_reasons: rev ? [] : ["no_published_revision"], data_updated_at: iso(rev?.published_at),
         };

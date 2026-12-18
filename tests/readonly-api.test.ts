@@ -77,3 +77,16 @@ describe("datasets", () => {
     expect(await state()).toEqual(before);
   });
 });
+
+describe("published report content", () => {
+  it("serves the app's own report sections (channels and funnel included), not figures copied from other apps", async () => {
+    const created = await call("editor", "POST", "/reports", { kind: "weekly", business_id: "sb", period_start: week.start, period_end: week.end });
+    expect((await call("editor", "POST", `/reports/${created.body.id}/publish`)).status).toBe(200);
+    const r = await ro(`/datasets/reports/${created.body.id}`);
+    expect(r.status).toBe(200);
+    const c = r.body.data.published_revision.content;
+    expect(Object.keys(c).sort()).toEqual(["activities", "advertising", "channels", "funnel", "generated_on", "performance", "period", "promotions"]);
+    expect(c.channels.total.revenue).toBe(1200);
+    expect(c.funnel.map((m: any) => m.key)).toContain("conversion_rate");
+  });
+});
