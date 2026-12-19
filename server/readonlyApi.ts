@@ -21,12 +21,14 @@ import { HttpError } from "./http";
 import { withReadonlyScope, ReadonlyAbandoned } from "./db";
 import { registerWork } from "./routes/work";
 import { registerReports } from "./routes/reports";
+import { registerDashboard } from "./routes/dashboard";
+import { registerGifts } from "./routes/gifts";
 import { businessHeadline, advertising, promotionList, sourceStatus, defaultRange } from "./routes/dashboard";
 import { OPERATIONS_TZ, todayIn } from "../shared/dates";
 import { createReadonlyApi, ApiError, invalid, notFound, unavailable, paginate, type Ctx } from "./readonly-api.mjs";
 
 export const READONLY_APP = { id: "sb-marketing-dashboard", name: "Marketing Dashboard", url: "https://sb-marketing-dashboard.netlify.app/",
-  notes: ["Only figures this app owns are served; copies of Gross Profit, Product Revenue Breakdown, Corporate Gifting and Task Tracker data are not.",
+  notes: ["Only figures this app owns are served; copies of Gross Profit, Product Revenue Breakdown, Corporate Gifting and Task Tracker data are not, except in the views dataset (off unless switched on), which serves the dashboard pages as they are shown.",
     "Metric periods are business dates; the weekly report week runs Saturday to Friday."] };
 const BUSINESS = { values: ["sb", "p2s", "perksradar"] };
 const COMPARE = { values: ["previous_period", "same_dates_last_month", "same_dates_last_year", "none"] };
@@ -59,8 +61,45 @@ function reportCorporate(c: any) {
 const reportCorporateGifts = (g: any) => (g ? { completed: (g.completed ?? []).map((x: any) => ({ title: x.title, owner: x.owner ?? null,
   marketplaces: x.marketplaces ?? [], completed_on: x.completed_on ?? null, source: x.source ?? null, kind: x.kind ?? null })) } : null);
 
+// ── The `views` dataset: page answers with internal metadata removed ──
+const VIEWS = ["overview", "summary", "sales", "vendors", "profitability", "advertising", "promotions", "calendar"];
+/** Channel scopes as the product tables store them, e.g. channel:shopify_report or online_store. */
+const CHANNEL = /^[a-z0-9_]{1,40}(:[a-z0-9_]{1,40})?$/;
+/** One import source: who it is and when it last worked; never its error text or settings. */
+const sourceSummary = (x: any) => (x ? { id: x.id, label: x.label, business_id: x.business_id ?? null, kind: x.kind ?? null, status: x.status ?? null,
+  blocked_reason: x.blocked_reason ?? null, last_success_at: iso(x.last_success_at), last_failure_at: iso(x.last_failure_at),
+  ...(x.last_collected !== undefined ? { last_collected_at: iso(x.last_collected) } : {}), has_error: !!x.last_error } : null);
+const statusSummary = (s: any) => (s ? {
+  sources: (s.sources ?? []).map(sourceSummary),
+  sheets: (s.sheets ?? []).map((x: any) => ({ id: x.id, label: x.label, role: x.role, business_id: x.business_id ?? null, year: x.year ?? null, active: !!x.active,
+    last_success_at: iso(x.last_success_at), last_attempt_at: iso(x.last_attempt_at), has_error: !!x.last_error })),
+  missing_weekly_figures: s.weekly?.missing ?? [], stale_count: s.staleCount ?? null } : null);
+/** A promotion's business fields (sync bookkeeping removed). */
+const PROMO_FIELDS = ["id", "business_id", "year", "kind", "title", "start_date", "end_date", "date_text", "offer", "code", "channels", "materials", "vendor",
+  "vendor_cost_reduction", "customer_discount", "special_dates_text", "special_cost_reduction", "special_customer_discount", "terms", "collection_url",
+  "feature_date", "prep_deadline", "execution_status", "execution_note", "owner", "task_count", "task_done", "open_reviews", "sources", "updated_at"];
+const promotionRow = (p: any) => Object.fromEntries(PROMO_FIELDS.filter((k) => k in p).map((k) => [k, k === "updated_at" ? iso(p[k]) : p[k]]));
+const calendarItem = (i: any) => {
+  const { plans, ids, ...rest } = i;
+  return { ...rest, ...(ids ? { ids: ids.map((x: any) => ({ id: x.id, business: x.business })) } : {}),
+    promotions: (i.promotions ?? []).map((p: any) => ({ id: p.id, title: p.title ?? null, business: p.business ?? p.business_id ?? null, status: p.status ?? p.execution_status ?? null,
+      start_date: p.start_date ?? null, end_date: p.end_date ?? null })) };
+};
+/** Keys that never leave the app, wherever they appear in a page answer. */
+const NEVER = new Set(["last_error", "config", "configuration", "credentials", "secret", "secrets", "token", "api_key", "password",
+  "review_state", "missing_from_source_since", "source_row_hash", "stack"]);
+function scrubView(x: any, key = ""): any {
+  if (Array.isArray(x)) return key === "promotions" ? x.map((p) => (p && typeof p === "object" && "execution_status" in p ? promotionRow(p) : scrubView(p))) : x.map((y) => scrubView(y));
+  if (!x || typeof x !== "object" || x instanceof Date) return x;
+  if (key === "status" && Array.isArray(x.sources)) return statusSummary(x);
+  if ((key === "source" || key === "salesSource") && "kind" in x && ("config" in x || "last_error" in x)) return sourceSummary(x);
+  const out: any = {};
+  for (const [k, v] of Object.entries(x)) if (!NEVER.has(k)) out[k] = scrubView(v, k);
+  return out;
+}
+
 async function viaRoute(path: string, params: Record<string, string | null | undefined> = {}) {
-  if (!router) { router = new Router(); registerWork(router); registerReports(router); }
+  if (!router) { router = new Router(); registerWork(router); registerReports(router); registerDashboard(router); registerGifts(router); }
   const url = new URL(`https://readonly.invalid/api${path}`);
   for (const [k, v] of Object.entries(params)) if (v) url.searchParams.set(k, v);
   const found = router.match("GET", path);
@@ -220,6 +259,39 @@ export const readonlyHandler = createReadonlyApi({
               corporate: reportCorporate(c.corporate), corporate_gifts: reportCorporateGifts(c.corporate_gifts) } : null } : null },
           status: rev ? "ok" : "empty", status_reasons: rev ? [] : ["no_published_revision"], data_updated_at: iso(rev?.published_at),
         };
+      },
+    },
+    // Dashboard pages for the SB Command Center, read-only, as each page's own GET route answers them (same figures, same
+    // period rules), including product, vendor and profit figures and the Task Tracker work summaries on Overview and
+    // Summary. Off unless READONLY_API_DATASETS names `views`.
+    // Internal metadata is removed on the way out: source error text and settings, sync bookkeeping, and plan details.
+    views: {
+      optIn: true,
+      description: "One dashboard page as its own route answers it: overview, summary, sales, vendors, profitability, advertising or promotions (business sb, p2s or perksradar), or calendar (gift and sheet occasions with their linked promotions; plans are not included). Includes product, vendor and profit figures, and the Task Tracker work summaries shown on Overview and Summary. from/to = the page's period (calendar: at most 400 days, default this calendar year). channel filters sales and vendors, e.g. channel:shopify_report.",
+      pollMinutes: 60, cacheMs: 60_000, timezone: OPERATIONS_TZ, currency: "USD",
+      query: { params: { view: { values: VIEWS }, business: BUSINESS, compare: COMPARE, channel: { re: CHANNEL } }, dates: { maxDays: 731 } },
+      list: async ({ query }: Ctx) => {
+        const v = query.filters.view;
+        if (!v) throw invalid("view is required.");
+        if (query.filters.channel && v !== "sales" && v !== "vendors") throw invalid("channel applies to the sales and vendors views only.");
+        if (v === "calendar") {
+          const year = String((query.from || todayIn(OPERATIONS_TZ)).slice(0, 4));
+          const from = query.from || `${year}-01-01`, to = query.to || `${year}-12-31`;
+          if (Date.parse(to) - Date.parse(from) > 400 * 864e5) throw invalid("The calendar covers at most 400 days.");
+          const b = query.filters.business ?? null;
+          const agenda: any = await viaRoute("/occasions/agenda", { from, to, type: "all", business: b });
+          const occasions: any = await viaRoute("/gift-occasions", { year });
+          return { data: { from, to, items: (agenda.items ?? []).map(calendarItem), note: agenda.note ?? null,
+            occasions: b ? occasions.filter((o: any) => !Array.isArray(o.brands) || !o.brands.length || o.brands.includes(b)) : occasions },
+            period: { from, to }, filters: { view: v, business: b } };
+        }
+        const b = query.filters.business ?? "sb";
+        const period = { start: query.from ?? null, end: query.to ?? null, compare: query.filters.compare ?? null };
+        const raw: any = v === "overview" ? await viaRoute("/overview", period)
+          : await viaRoute(`/business/${b}/${v}`, { ...period, channel: query.filters.channel });
+        const data = scrubView(raw);
+        return { data, period: query.from ? { from: query.from, to: query.to } : (data?.period ? { from: data.period.start, to: data.period.end } : undefined),
+          filters: { view: v, business: v === "overview" ? null : b } };
       },
     },
     sources: {
