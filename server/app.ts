@@ -13,6 +13,8 @@ import { registerSettings } from "./routes/settings";
 import { registerPlanning } from "./routes/planning";
 import { registerReview } from "./routes/review";
 import { registerGiftCatalog } from "./routes/giftCatalog";
+import { registerGiftSales } from "./routes/giftSales";
+import { handleGiftSalesIntake } from "./giftSales/store";
 import { handleGiftFeed } from "./giftCatalog/feed";
 import { handleGiftImport } from "./giftCatalog/imports";
 import { handleReviewIntake } from "./review";
@@ -36,6 +38,7 @@ export function createApp() {
   registerPlanning(r);
   registerReview(r);
   registerGiftCatalog(r);
+  registerGiftSales(r);
 
   return async function handle(req: Request): Promise<Response> {
     const url = new URL(req.url);
@@ -52,6 +55,8 @@ export function createApp() {
       if (path.startsWith("/review-intake/")) return await handleReviewIntake(req, path);
       // Gift classification feed for Plant Revenue Breakdown and Gross Profit: per-app feed secret only (no session).
       if (path.startsWith("/gift-classification/")) return await handleGiftFeed(req, path);
+      // Gift sales: order-line batches and collection failures from the collector; its own credential only (no session).
+      if (path.startsWith("/gift-sales/v1/")) return await handleGiftSalesIntake(req, path);
       // Weekly classification run: imports catalog details and classifications with its own credential (no session).
       if (path === "/gift-catalog/import" || path === "/gift-catalog/import/status") return await handleGiftImport(req, path);
       let m = /^\/submissions\/([A-Za-z0-9_.:-]{3,120})\/attachments$/.exec(path);

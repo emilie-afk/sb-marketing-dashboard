@@ -97,6 +97,7 @@ function ReportView({ id, role }: { id: string; role: string }) {
           <tbody>{c.corporate_gifts.completed.map((x: any) => <tr key={x.id}><td>{x.completed_on}</td><td>{x.title}</td><td>{x.marketplaces.join(", ")}</td><td>{x.owner ?? "—"}</td><td>{x.source}{x.kind !== "Check-off" ? ` · ${x.kind}` : ""}</td></tr>)}</tbody></table></div>
           : <div className="state">No check-off items completed in this period.</div>}</>}
       </Section>}
+      {c.gift_sales && <GiftSalesBlock g={c.gift_sales} />}
       <Section title="Promotions" sub="Promotions whose dates overlap this period.">
         <PromotionList items={[...c.promotions.current, ...c.promotions.upcoming]} /></Section>
       <Section title="Activities" sub="Activities reported for this period. A week running past the period counts by the share of its days inside it.">{c.activities.length ? <ActivityList items={c.activities} /> : <div className="state">None reported.</div>}</Section>
@@ -147,4 +148,35 @@ function CorporateSnapshot({ d }: { d: any }) {
         <ul>{w.recent.map((r: any, i: number) => <li key={i}><b>{r.kind === "blocker" ? "Blocker" : "Decision"}:</b> {r.title}{r.supplier ? ` (${r.supplier})` : ""} <span className="sub">{String(r.at).slice(0, 10)}{r.kind === "blocker" && r.status !== "open" ? " · resolved" : ""}</span></li>)}</ul></>}
     </>}
   </div>;
+}
+
+/** Gift products and rule-identified corporate orders (Shopify order lines, classified by the Gift Catalog). Saved with the revision. */
+export function GiftSalesBlock({ g }: { g: any }) {
+  const units = (x: any) => `${x.net_units} net (${x.units_ordered} ordered, ${x.units_reversed} reversed)`;
+  const sub = <>Shopify order lines on the day each sale, return or edit happened (store time, USD), Sellbrite and Faire left out as in the Website revenue. Part of total revenue, never added to it.{g.last_update ? ` Collected ${when(g.last_update)}.` : ""}</>;
+  return <Section title="Gift products and corporate orders – Succulents Box" sub={sub}>
+    {g.exceptions?.length > 0 && <div className="notice"><b>Exceptions</b><ul className="list">{g.exceptions.map((e: any, i: number) => <li key={i}>{e.source} · {e.label}</li>)}</ul></div>}
+    {g.status === "missing" || g.status === "unavailable" ? <div className="state">{g.note}</div> : <>
+      {g.notes?.map((n: string, i: number) => <p key={i} className="sub">{n}</p>)}
+      <h3 style={{ margin: "8px 0 6px" }}>Product sales by revenue group</h3>
+      <div className="table-wrap"><table><thead><tr><th>Revenue group</th><th>Net product revenue</th><th>Units</th></tr></thead>
+        <tbody>{g.groups.map((r: any) => <tr key={r.group}><td>{r.label}{r.gift ? "" : <span className="sub"> (not a gift group)</span>}</td><td>{money(r.net)}</td><td>{units(r)}</td></tr>)}</tbody></table></div>
+      <p className="sub">Classified: {money(g.coverage.classified_net)} of {money(g.coverage.product_net)} product revenue{g.coverage.share !== null ? ` (${(g.coverage.share * 100).toFixed(1)}%)` : ""}. {g.coverage.note ?? ""}
+        {g.unclassified.length > 0 && <> Unclassified: {g.unclassified.map((u: any) => `${u.label} ${money(u.net)}`).join("; ")}.</>}
+        {g.excluded.service_lines.net !== 0 && <> Service lines (not products) {money(g.excluded.service_lines.net)} left out.</>}
+        {g.classification && <> {g.classification.label}.</>}</p>
+      {g.top_products.length > 0 && <><h3 style={{ margin: "12px 0 6px" }}>Top gift products</h3>
+        <div className="table-wrap"><table><thead><tr><th>Product</th><th>Group</th><th>Net product revenue</th><th>Units</th></tr></thead>
+          <tbody>{g.top_products.map((p: any) => <tr key={p.variant_id}><td>{p.title ?? `Variant ${p.variant_id}`}</td><td>{p.group.replace("_gift", "").replace(/^./, (x: string) => x.toUpperCase())}</td><td>{money(p.net)}</td><td>{units(p)}</td></tr>)}</tbody></table></div></>}
+      <h3 style={{ margin: "12px 0 6px" }}>Corporate orders (identified by rule)</h3>
+      <div className="sub" style={{ marginBottom: 6 }}>Counted only from verified corporate marketplace channels{g.rules?.length ? ` (${g.rules.map((r: any) => `${r.label}${r.verified ? "" : ": awaiting verification"}`).join(", ")})` : ""}. Buying a corporate gift product does not make an order corporate. Each order is counted once, in the period of its first sale.</div>
+      <div className="table-wrap"><table><tbody>
+        <tr><td>Corporate orders</td><td>{g.corporate.orders}{g.corporate.by_rule.length > 1 ? ` (${g.corporate.by_rule.map((r: any) => `${r.label} ${r.orders}`).join(", ")})` : ""}</td></tr>
+        <tr><td>Gift-product revenue in those orders</td><td>{money(g.corporate.gift_product_net)} · {g.corporate.gift_units.net_units} net units</td></tr>
+        <tr><td>Whole-order total (all products, shipping {money(g.corporate.order_shipping)}, taxes {money(g.corporate.order_taxes)})</td><td>{money(g.corporate.order_total)}</td></tr>
+      </tbody></table></div>
+      {g.corporate.pending_verification.length > 0 && <p className="sub">Not counted until the channel's own order list has been reconciled with Shopify: {g.corporate.pending_verification.map((p: any) => `${p.label} ${p.orders} order(s), ${money(p.product_net)} product revenue`).join("; ")}.</p>}
+    </>}
+    {g.missing_days?.length > 0 && <p className="sub">Missing days (not counted as zero): {g.missing_days.join(", ")}.</p>}
+  </Section>;
 }
