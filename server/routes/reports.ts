@@ -1,6 +1,7 @@
 // Weekly and monthly reports. A revision freezes its figures and the import runs they came from; published
 // revisions never change (database trigger). Corrections create a new revision.
 import { z } from "zod";
+import { giftSalesFor } from "../giftSales/store";
 import { createHash, randomUUID } from "node:crypto";
 import type { Router } from "../router";
 import { query, one, tx } from "../db";
@@ -166,6 +167,7 @@ export async function buildSnapshot(b: string | null, start: string, end: string
       p2s_products: p2s ? await productsAndVendors("p2s", range, "previous_period", {}, { nearest: false }) : null,
       corporate: sb ? { sample_signups: signups, workflow } : null,
       corporate_gifts: await corporateCompletedInPeriod(b, start, end),
+      gift_sales: sb ? await giftSalesFor(range).catch(() => ({ status: "unavailable", note: "Gift sales could not be loaded for this period." })) : null,
     },
     runs: [...runIds] as string[],
   };

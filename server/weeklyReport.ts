@@ -7,7 +7,7 @@
 //
 // What: the same snapshot as a report made on the Reports page (buildSnapshot): same figures, scope, periods, timezone
 // and comparisons. Stored as an ordinary report with origin 'automatic', revision 1 published straight away.
-// Corrections: when a later import changes an automatic week's figures (compared by fingerprint, read times
+// Corrections: when a later import or gift-sales change (report_source_changes) changes an automatic week's figures (compared by fingerprint, read times
 // excluded), a correction revision is added; earlier revisions stay. Repeat checks with unchanged data write nothing.
 //
 // Delivery: each new automatic revision is announced to the Command Center (signed POST, COMMAND_CENTER_REPORT_HOOK_URL
@@ -22,7 +22,7 @@ import { missingWeeklyFigures } from "./routes/dashboard";
 import { logServerError, redact } from "./redact";
 
 export const AUTO_REPORT_ACTOR = "automatic weekly report";
-/** Automatic weeks re-checked for corrections. */
+/** Recent automatic weeks re-checked after any change; older weeks only when a change covers them (see the check). */
 const CORRECTION_WEEKS = 8;
 const COMPARISONS = ["previous_period", "same_dates_last_month", "same_dates_last_year"] as const;
 
@@ -55,7 +55,8 @@ async function sourceRuns(week: DateRange, snapshotRuns: string[]) {
 }
 async function sourceUpdates() {
   return query<{ id: string; label: string; updated_at: string | null }>(
-    `select s.id, s.label, (select max(collected_at) from import_runs r where r.source_id = s.id and r.outcome = 'accepted') as updated_at
+    `select s.id, s.label, coalesce((select max(collected_at) from import_runs r where r.source_id = s.id and r.outcome = 'accepted'),
+                                    case when s.id = 'shopify.gift_sales' then (select max(collected_at) from gift_sales_batches where status = 'accepted') end) as updated_at
        from source_connections s order by s.label`);
 }
 
@@ -91,13 +92,16 @@ async function createWeek(week: DateRange, data: Compiled) {
 async function correctWeek(reportId: string, week: DateRange, data: Compiled) {
   return tx(async (c) => {
     await lockWeek(c, week);
-    const last = (await c.query("select revision, fingerprint from report_revisions where report_id = $1 and state = 'published' order by revision desc limit 1", [reportId])).rows[0];
+    const last = (await c.query("select revision, fingerprint, content from report_revisions where report_id = $1 and state = 'published' order by revision desc limit 1", [reportId])).rows[0];
     if (!last || last.fingerprint === data.fingerprint) return null;
+    // Say when the change is a new automatic gift classification rather than new sales data.
+    const before = last.content?.gift_sales?.classification?.label ?? null, after = data.content?.gift_sales?.classification?.label ?? null;
+    const note = before !== after && after ? `Source data for this week changed after it was compiled. Gift products: ${after}.` : "Source data for this week changed after it was compiled.";
     const next = last.revision + 1;
     const rev = (await c.query(
       `insert into report_revisions (report_id, revision, state, content, source_runs, corrects_revision, correction_note, created_by, published_at, fingerprint, completeness)
        values ($1, $2, 'published', $3, $4, $5, $6, $7, now(), $8, $9) returning id`,
-      [reportId, next, JSON.stringify(data.content), data.runs, last.revision, "Source data for this week changed after it was compiled.", AUTO_REPORT_ACTOR, data.fingerprint, JSON.stringify(data.completeness)])).rows[0];
+      [reportId, next, JSON.stringify(data.content), data.runs, last.revision, note, AUTO_REPORT_ACTOR, data.fingerprint, JSON.stringify(data.completeness)])).rows[0];
     await c.query("insert into report_deliveries (revision_id) values ($1)", [rev.id]);
     return { reportId, revisionId: rev.id as string, revision: next };
   });
@@ -168,7 +172,9 @@ export async function checkWeeklyReports(opts: { force?: boolean; now?: Date } =
   if (autoReportsOff()) return { outcome: "off" };
   const today = todayIn(OPERATIONS_TZ, opts.now);
   const due = dueReportWeek(today);
-  const newestImport = (await one<{ t: string | null }>("select max(received_at) t from import_runs where outcome = 'accepted'"))?.t ?? null;
+  // Gift sales keep their own tables; report_source_changes lists their changes beside accepted imports.
+  await (await import("./giftSales/store")).ensureClassificationRevision().catch((e) => logServerError("gift-sales-classification", e));
+  const newestImport = (await one<{ t: string | null }>("select max(at) t from report_source_changes"))?.t ?? null;
   try {
     const { missing } = await missingWeeklyFigures(today);
     let created: { week: string; revision: number } | null = null, waiting = false;
@@ -180,17 +186,27 @@ export async function checkWeeklyReports(opts: { force?: boolean; now?: Date } =
         if (r) { created = { week: formatRange(due), revision: 1 }; await audit(AUTO_REPORT_ACTOR, "report.publish", "report", r.reportId, { revision: 1, automatic: true, missing, forced: !!opts.force && missing.length > 0 }); }
       }
     }
-    // Corrections: automatic weeks within reach whose figures changed since their latest revision.
+    // Corrections: every automatic week whose figures a change since its latest revision can affect. Recent weeks are
+    // re-checked after any change (as before); older weeks when a change covers the week or one of its comparison
+    // periods (gift-sales corrections and classification revisions carry the days they affect, imports their period).
     const corrections: { week: string; revision: number }[] = [];
     let unchanged = 0;
-    const weeks = await query<{ id: string; s: string; e: string }>(
-      `select id, to_char(period_start,'YYYY-MM-DD') s, to_char(period_end,'YYYY-MM-DD') e from reports
-        where origin = 'automatic' and kind = 'weekly' and period_end >= $1 order by period_end`, [addDays(due.end, -7 * CORRECTION_WEEKS)]);
+    const recentFrom = addDays(due.end, -7 * CORRECTION_WEEKS);
+    const all = await query<{ id: string; s: string; e: string; last: string | null }>(
+      `select r.id, to_char(r.period_start,'YYYY-MM-DD') s, to_char(r.period_end,'YYYY-MM-DD') e,
+              (select max(v.created_at) from report_revisions v where v.report_id = r.id and v.state = 'published') last
+         from reports r where r.origin = 'automatic' and r.kind = 'weekly' order by r.period_end`);
+    const oldest = all.reduce<string | null>((a, w) => (!w.last ? a : !a || w.last < a ? w.last : a), null);
+    const changes = oldest ? await query<{ at: string; f: string | null; t: string | null }>(
+      "select at, to_char(from_day,'YYYY-MM-DD') f, to_char(to_day,'YYYY-MM-DD') t from report_source_changes where at > $1", [oldest]) : [];
+    const weeks = all.filter((w) => {
+      const since = changes.filter((c) => !w.last || new Date(c.at) > new Date(w.last));
+      if (!since.length) return false;
+      if (w.e >= recentFrom) return true;
+      const ranges = [{ start: w.s, end: w.e }, ...COMPARISONS.map((k) => comparisonPeriod({ start: w.s, end: w.e }, k))];
+      return since.some((c) => c.f && c.t && ranges.some((r) => c.f! <= r.end && c.t! >= r.start));
+    });
     for (const w of weeks) {
-      const last = await one<{ created_at: string }>("select created_at from report_revisions where report_id = $1 and state = 'published' order by revision desc limit 1", [w.id]);
-      // Only weeks with an accepted import since their latest revision are compiled again.
-      const newer = await one("select 1 from import_runs where outcome = 'accepted' and received_at > $1 limit 1", [last?.created_at ?? "epoch"]);
-      if (!newer) continue;
       const week = { start: w.s, end: w.e };
       const stillMissing = w.s === due.start && w.e === due.end ? missing : (await missingWeeklyFigures(addDays(w.e, 4))).missing;
       const r = await correctWeek(w.id, week, await compile(week, stillMissing));
@@ -213,7 +229,7 @@ export async function weeklyCheckNeeded() {
   if (autoReportsOff()) return false;
   const s = await one<{ last_import_seen: string | null; last_outcome: string | null }>("select last_import_seen, last_outcome from weekly_report_state where id = 1");
   if (s?.last_outcome === "failed") return true;
-  const newer = await one("select 1 from import_runs where outcome = 'accepted' and ($1::timestamptz is null or received_at > $1) limit 1", [s?.last_import_seen ?? null]);
+  const newer = await one("select 1 from report_source_changes where ($1::timestamptz is null or at > $1) limit 1", [s?.last_import_seen ?? null]);
   if (newer) return true;
   return !!(await one("select 1 from report_deliveries where status = any($1) limit 1", [waitingStatuses()]));
 }
@@ -229,7 +245,7 @@ export async function weeklyRetryNeeded() {
   // settings become valid picks it up.
   if (await one("select 1 from report_deliveries where status = any($1) and (status <> 'failed' or attempts < $2) limit 1", [waitingStatuses(), MAX_DELIVERY_ATTEMPTS])) return true;
   if (!s?.last_import_seen) return false;
-  return !!(await one("select 1 from import_runs where outcome = 'accepted' and received_at > $1 and received_at < now() - interval '10 minutes' limit 1", [s.last_import_seen]));
+  return !!(await one("select 1 from report_source_changes where at > $1 and at < now() - interval '10 minutes' limit 1", [s.last_import_seen]));
 }
 
 /** Status for the Reports page. */
